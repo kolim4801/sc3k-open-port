@@ -1,0 +1,97 @@
+project SC3K_Tests is
+   type Mode_Type is ("Verification", "Release");
+   Mode : Mode_Type := external ("SC3K_BUILD_MODE", "Verification");
+   type Arch_Type is ("x86_64", "aarch64");
+   Arch : Arch_Type := external ("SC3K_ARCH", "x86_64");
+   type Wrap_Type is ("false", "true");
+   Wrap_Heap : Wrap_Type := external ("SC3K_WRAP_HEAP", "false");
+   Build_Root := external ("SC3K_TEST_BUILD_ROOT", "../obj/tests");
+
+   Arch_C_Switches := ();
+   case Arch is
+      when "x86_64" =>
+         Arch_C_Switches := ("-DSC3K_HAS_SDL3=1");
+      when "aarch64" =>
+         Arch_C_Switches := ("-DSC3K_HAS_SDL3=0");
+         for Target use "aarch64-linux-gnu";
+   end case;
+
+   for Languages use ("Ada", "C");
+   for Source_Dirs use (".", "../src_ada", "../include", "../src_c");
+   Base_Sources :=
+     ("sc3k.ads", "sc3k-types.ads", "sc3k-bridge.ads", "sc3k-bridge.adb",
+      "sc3k-simulation.ads", "sc3k-simulation.adb",
+      "sc3k-parallel.ads", "sc3k-parallel.adb",
+      "sc3k-prng.ads", "sc3k-prng.adb",
+      "sc3k-cadastral.ads", "sc3k-cadastral.adb",
+      "sc3k-civic.ads", "sc3k-civic.adb",
+      "sc3k-networks.ads", "sc3k-networks.adb",
+      "sc3k-districts.ads", "sc3k-districts.adb",
+      "sc3k-transit.ads", "sc3k-transit.adb",
+      "sc3k-traffic.ads", "sc3k-traffic.adb",
+      "sc3k-trade.ads", "sc3k-trade.adb",
+      "sc3k-history.ads", "sc3k-history.adb",
+      "sc3k-blueprints.ads", "sc3k-blueprints.adb",
+      "sc3k-commands.ads", "sc3k-commands.adb",
+      "sc3k_bridge.h", "sc3k_internal.h", "codec_refpack_lzo.c",
+      "archive_ixf_dat.c", "input_unified.c", "networks_simd.c",
+      "codec_xa_audio.c", "ui_adaptive.c", "net_selfhost.c", "render_iso.c");
+   case Wrap_Heap is
+      when "false" =>
+         for Source_Files use Base_Sources & ("test_abi_layout.c", "test_codecs_archive.c", "test_m2_gate.c", "test_m3_gate.c", "test_m4_gate.c", "test_m5_gate.c", "test_cross_arch_lockstep.c");
+         for Main use ("test_abi_layout.c", "test_codecs_archive.c", "test_m2_gate.c", "test_m3_gate.c", "test_m4_gate.c", "test_m5_gate.c", "test_cross_arch_lockstep.c");
+         for Object_Dir use Build_Root & "/" & Arch & "/" & Mode & "/obj";
+      when "true" =>
+         for Source_Files use Base_Sources & ("test_m2_zero_alloc.c");
+         for Main use ("test_m2_zero_alloc.c");
+         for Object_Dir use Build_Root & "/" & Arch & "/" & Mode & "/obj_wrap";
+   end case;
+   for Exec_Dir use Build_Root & "/" & Arch & "/" & Mode;
+
+   package Compiler is
+      case Mode is
+         when "Verification" =>
+            for Default_Switches ("Ada") use
+              ("-gnat2022", "-gnata", "-gnato", "-gnatVa", "-fstack-check", "-g", "-O1");
+            for Default_Switches ("C") use
+              ("-std=c23", "-D_POSIX_C_SOURCE=200809L", "-Wall", "-Wextra", "-Werror", "-g", "-O1",
+               "-fsanitize=address,undefined") & Arch_C_Switches;
+         when "Release" =>
+            for Default_Switches ("Ada") use
+              ("-gnat2022", "-O3", "-gnatp", "-gnatn", "-flto", "-fno-strict-aliasing", "-ffp-contract=off");
+            for Default_Switches ("C") use
+              ("-std=c23", "-D_POSIX_C_SOURCE=200809L", "-Wall", "-Wextra", "-Werror", "-O3", "-DNDEBUG",
+               "-flto", "-fno-strict-aliasing", "-ffp-contract=off") & Arch_C_Switches;
+      end case;
+   end Compiler;
+
+   package Builder is
+      for Executable ("test_codecs_archive.c") use "test_codecs_archive";
+      for Executable ("test_m2_gate.c") use "test_m2_gate";
+      for Executable ("test_m3_gate.c") use "test_m3_gate";
+      for Executable ("test_m4_gate.c") use "test_m4_gate";
+      for Executable ("test_m5_gate.c") use "test_m5_gate";
+      for Executable ("test_cross_arch_lockstep.c") use "test_cross_arch_lockstep";
+      for Executable ("test_m2_zero_alloc.c") use "test_m2_zero_alloc";
+   end Builder;
+
+   package Binder is
+      for Default_Switches ("Ada") use ("-static");
+   end Binder;
+
+   package Linker is
+      case Mode is
+         when "Verification" =>
+            for Default_Switches ("C") use ("-fsanitize=address,undefined", "-lm", "-lpthread");
+         when "Release" =>
+            for Default_Switches ("C") use ("-flto", "-lm", "-lpthread");
+            case Wrap_Heap is
+               when "true" =>
+                  for Switches ("test_m2_zero_alloc.c") use
+                    ("-flto", "-Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc", "-lm", "-lpthread");
+               when "false" =>
+                  null;
+            end case;
+      end case;
+   end Linker;
+end SC3K_Tests;

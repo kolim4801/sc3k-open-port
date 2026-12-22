@@ -1,0 +1,80 @@
+project SC3K_Port is
+   type Build_Mode_Type is ("Verification", "Release");
+   Build_Mode : Build_Mode_Type := external ("SC3K_BUILD_MODE", "Verification");
+   type Arch_Type is ("x86_64", "aarch64");
+   Arch : Arch_Type := external ("SC3K_ARCH", "x86_64");
+   type Test_Mode_Type is ("false", "true");
+   ABI_Test : Test_Mode_Type := external ("SC3K_ABI_TEST", "false");
+
+   for Languages use ("Ada", "C");
+   case ABI_Test is
+      when "false" =>
+         for Source_Dirs use ("src_ada", "src_c", "include");
+         for Main use ("main_client.c", "main_dedicated.c");
+      when "true" =>
+         for Source_Dirs use ("src_ada", "tests", "include");
+         for Main use ("test_abi_layout.c");
+   end case;
+
+   Arch_C_Switches := ();
+   case Arch is
+      when "x86_64" =>
+         Arch_C_Switches := ("-DSC3K_HAS_SDL3=1");
+         for Object_Dir use "obj/" & Build_Mode;
+         for Exec_Dir use "bin/" & Build_Mode;
+      when "aarch64" =>
+         Arch_C_Switches := ("-DSC3K_HAS_SDL3=0");
+         for Target use "aarch64-linux-gnu";
+         for Object_Dir use "obj/aarch64/" & Build_Mode;
+         for Exec_Dir use "bin/aarch64/" & Build_Mode;
+   end case;
+
+   package Compiler is
+      case Build_Mode is
+         when "Verification" =>
+            for Default_Switches ("Ada") use
+              ("-gnat2022", "-gnata", "-gnato", "-gnatVa", "-fstack-check", "-g", "-O1");
+            for Default_Switches ("C") use
+              ("-std=c23", "-Wall", "-Wextra", "-Werror", "-g", "-O1",
+               "-fsanitize=address,undefined") & Arch_C_Switches;
+         when "Release" =>
+            for Default_Switches ("Ada") use
+              ("-gnat2022", "-O3", "-gnatp", "-gnatn", "-flto", "-fno-strict-aliasing", "-ffp-contract=off");
+            for Default_Switches ("C") use
+              ("-std=c23", "-O3", "-DNDEBUG", "-flto", "-fno-strict-aliasing", "-ffp-contract=off") & Arch_C_Switches;
+      end case;
+   end Compiler;
+
+   package Builder is
+      for Executable ("main_client.c") use "sc3k-client";
+      for Executable ("main_dedicated.c") use "sc3k-dedicated";
+      for Executable ("test_abi_layout.c") use "test_abi_layout";
+   end Builder;
+
+   package Binder is
+      for Default_Switches ("Ada") use ("-static");
+   end Binder;
+
+   package Linker is
+      case Build_Mode is
+         when "Verification" =>
+            for Default_Switches ("C") use ("-fsanitize=address,undefined", "-lm", "-lpthread");
+            for Switches ("main_dedicated.c") use ("-fsanitize=address,undefined", "-lm", "-lpthread");
+            case Arch is
+               when "x86_64" =>
+                  for Switches ("main_client.c") use ("-fsanitize=address,undefined", "-lSDL3", "-lm", "-lpthread");
+               when "aarch64" =>
+                  for Switches ("main_client.c") use ("-fsanitize=address,undefined", "-lm", "-lpthread");
+            end case;
+         when "Release" =>
+            for Default_Switches ("C") use ("-flto", "-lm", "-lpthread");
+            for Switches ("main_dedicated.c") use ("-flto", "-lm", "-lpthread");
+            case Arch is
+               when "x86_64" =>
+                  for Switches ("main_client.c") use ("-flto", "-lSDL3", "-lm", "-lpthread");
+               when "aarch64" =>
+                  for Switches ("main_client.c") use ("-flto", "-lm", "-lpthread");
+            end case;
+      end case;
+   end Linker;
+end SC3K_Port;

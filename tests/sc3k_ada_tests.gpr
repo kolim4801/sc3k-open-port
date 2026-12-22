@@ -1,0 +1,70 @@
+project SC3K_Ada_Tests is
+   type Mode_Type is ("Verification", "Release");
+   Mode : Mode_Type := external ("SC3K_BUILD_MODE", "Verification");
+   type Arch_Type is ("x86_64", "aarch64");
+   Arch : Arch_Type := external ("SC3K_ARCH", "x86_64");
+   Build_Root := external ("SC3K_TEST_BUILD_ROOT", "../build/gpr");
+
+   case Arch is
+      when "x86_64" =>
+         null;
+      when "aarch64" =>
+         for Target use "aarch64-linux-gnu";
+   end case;
+
+   for Languages use ("Ada", "C");
+   for Source_Dirs use (".", "../src_ada", "../include", "../src_c");
+   for Source_Files use
+     ("sc3k.ads", "sc3k-types.ads", "sc3k-bridge.ads", "sc3k-bridge.adb",
+      "sc3k-simulation.ads", "sc3k-simulation.adb",
+      "sc3k-parallel.ads", "sc3k-parallel.adb",
+      "sc3k-prng.ads", "sc3k-prng.adb",
+      "sc3k-cadastral.ads", "sc3k-cadastral.adb",
+      "sc3k-civic.ads", "sc3k-civic.adb",
+      "sc3k-networks.ads", "sc3k-networks.adb",
+      "sc3k-districts.ads", "sc3k-districts.adb",
+      "sc3k-transit.ads", "sc3k-transit.adb",
+      "sc3k-traffic.ads", "sc3k-traffic.adb",
+      "sc3k-trade.ads", "sc3k-trade.adb",
+      "sc3k-history.ads", "sc3k-history.adb",
+      "sc3k-blueprints.ads", "sc3k-blueprints.adb",
+      "sc3k-commands.ads", "sc3k-commands.adb",
+      "sc3k_bridge.h", "sc3k_internal.h", "networks_simd.c",
+      "test_determinism_sha256.adb", "bench_megacity_1024.adb");
+   for Main use ("test_determinism_sha256.adb", "bench_megacity_1024.adb");
+   for Object_Dir use Build_Root & "/" & Arch & "/" & Mode & "/obj_ada";
+   for Exec_Dir use Build_Root & "/" & Arch & "/" & Mode;
+
+   package Compiler is
+      case Mode is
+         when "Verification" =>
+            for Default_Switches ("Ada") use
+              ("-gnat2022", "-O1", "-g", "-gnata", "-gnatwa", "-gnatVa", "-fstack-check", "-ffp-contract=off");
+            for Default_Switches ("C") use
+              ("-std=c23", "-D_POSIX_C_SOURCE=200809L", "-Wall", "-Wextra", "-Werror", "-O1", "-g", "-ffp-contract=off");
+         when "Release" =>
+            for Default_Switches ("Ada") use
+              ("-gnat2022", "-O3", "-gnatp", "-gnatn", "-flto", "-fno-strict-aliasing", "-ffp-contract=off");
+            for Default_Switches ("C") use
+              ("-std=c23", "-D_POSIX_C_SOURCE=200809L", "-Wall", "-Wextra", "-Werror", "-O3", "-DNDEBUG", "-flto", "-fno-strict-aliasing", "-ffp-contract=off");
+      end case;
+   end Compiler;
+
+   package Builder is
+      for Executable ("test_determinism_sha256.adb") use "test_determinism_sha256";
+      for Executable ("bench_megacity_1024.adb") use "bench_megacity_1024";
+   end Builder;
+
+   package Binder is
+      for Default_Switches ("Ada") use ("-static");
+   end Binder;
+
+   package Linker is
+      case Mode is
+         when "Verification" =>
+            for Default_Switches ("Ada") use ("-lm", "-lpthread");
+         when "Release" =>
+            for Default_Switches ("Ada") use ("-flto", "-lm", "-lpthread");
+      end case;
+   end Linker;
+end SC3K_Ada_Tests;

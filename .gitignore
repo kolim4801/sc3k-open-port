@@ -1,0 +1,12 @@
+/obj/
+/bin/
+/build/
+/alire/
+/config/
+*.o
+*.ali
+*.bexch
+b~*
+core
+core.*
+*.core

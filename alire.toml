@@ -1,0 +1,8 @@
+name = "sc3k_open_port"
+description = "Phase 0 scaffold for the SC3500 clean-room engine port"
+version = "0.1.0-dev"
+project-files = ["sc3k_port.gpr"]
+executables = ["sc3k-client", "sc3k-dedicated"]
+
+[configuration]
+disabled = true
