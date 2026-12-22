@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.2.0
+
+- Authentic SimCity 3000 Unlimited runtime UI: a `fmt=2` bitmap decoder for `pf=7` RGB565 (`0xf81f` transparency) and `pf=3` grayscale, raw or RefPack-compressed, loads original UI sprites directly from the user's legal `Apps/Res/UI/Shared/*.ixf` archives. This is 100% clean-room; zero game assets are committed.
+- Classic cloud sidebar with 9 glowing tool pills and pop-out circular icon drawers mapped to distinct engine tools, plus high-DPI scaling and sprite-less beveled fallbacks.
+- Bottom cloud dock with green scrolling news ticker, 4 info boxes (city, pop, § funds, date), live R/C/I demand meter, Pause/Play/Speed LEDs, bright green `?` Query button, and News button.
+- Interactive diamond minimap with water, zones, roads, and terrain; an exact camera-marker box synced to `minimap_tile()`; and zoom/rotate/layers 4-frame button strips.
+- Periwinkle-blue Budget/Civic/Districts/Transit/Trade/Tools modal with focused-row highlight, slider tracks and knobs, Funds/YTD footer, `SYS` checkmark button, and Tile Query popup (mouse and touch).
+
 ## v0.1.0
 
 - Linux `x86_64` and `aarch64` release packages and source archive; `VERSION`, `tools/make-run.sh`, and `tools/make-release.sh` support release generation.

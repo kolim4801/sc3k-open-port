@@ -463,7 +463,8 @@ bool sc3k_platform_poll_basic(sc3k_platform_t *plat, sc3k_ui_state_t *ui)
 #if SC3K_HAS_SDL3
 static bool ui_modal_open(const sc3k_ui_state_t *ui)
 {
-    return ui->ctrl.menu_open || ui->ctrl.attach_open || ui->ctrl.radial_open;
+    return ui->ctrl.menu_open || ui->ctrl.attach_open || ui->ctrl.radial_open ||
+           ui->ctrl.query_popup_open;
 }
 
 static void sync_local_cursor(const sc3k_platform_t *plat, sc3k_ui_state_t *ui, const sc3k_input_state_t *input)
@@ -544,10 +545,8 @@ static void update_shift_modifier(sc3k_platform_t *plat, sc3k_ui_state_t *ui,
 
 static bool point_over_hud(const sc3k_ui_state_t *ui, const sc3k_platform_t *plat, int sx, int sy)
 {
-    (void)sx;
     if (!ui || !plat || !ui->show_debug_hud) return false;
-    int ticker_y = plat->height > 32 ? plat->height - 32 : 0;
-    return sy < 48 || sy >= ticker_y;
+    return sc3k_ui_point_over_hud(ui, plat->width, plat->height, sx, sy);
 }
 
 static void cancel_active_drag(sc3k_platform_t *plat, sc3k_ui_state_t *ui,
@@ -563,6 +562,22 @@ static void cancel_active_drag(sc3k_platform_t *plat, sc3k_ui_state_t *ui,
     }
     ui->local_dragging = false;
     if (ui_modal_open(ui)) ui->local_cursor_active = false;
+}
+
+static void apply_pending_ui_tool(sc3k_platform_t *plat, sc3k_ui_state_t *ui,
+                                  sc3k_input_state_t *input, sc3k_tool_command_t *cmd)
+{
+    if (!ui->ctrl.tool_selection_pending) return;
+    ui->ctrl.tool_selection_pending = false;
+    if (ui->ctrl.active_tool_cmd == SC3K_CMD_UNDO_LAST) {
+        cmd->cmd_kind = SC3K_CMD_UNDO_LAST;
+        cmd->player_slot = view_player_slot(ui, active_view_for_ui(plat, ui), input);
+    } else if (input) {
+        input->cmd_kind = ui->ctrl.active_tool_cmd;
+        input->tool_subtype = ui->ctrl.active_tool_subtype;
+        ui->local_drag_cmd_kind = input->cmd_kind;
+        cancel_active_drag(plat, ui, input);
+    }
 }
 
 static sc3k_world_meta_t *editable_meta_for_ui(const sc3k_ui_state_t *ui, sc3k_world_meta_t *meta)
@@ -587,6 +602,18 @@ static void interactive_key(sc3k_platform_t *plat, sc3k_ui_state_t *ui,
         if (ui->ctrl.attach_open || ui->ctrl.radial_open || ui->ctrl.menu_open) {
             ev.kind = SC3K_UI_EV_BACK;
             break;
+        }
+        if (ui->ctrl.query_popup_open) {
+            ui->ctrl.query_popup_open = false;
+            return;
+        }
+        if (ui->ctrl.active_drawer >= 0) {
+            ui->ctrl.active_drawer = -1;
+            return;
+        }
+        if (ui->ctrl.query_mode) {
+            ui->ctrl.query_mode = false;
+            return;
         }
         ui->quit_requested = true;
         return;
@@ -700,7 +727,9 @@ static void interactive_key(sc3k_platform_t *plat, sc3k_ui_state_t *ui,
         return;
     }
 
-    sc3k_ui_handle_event(ui, city, editable_meta_for_ui(ui, meta), cmd, &ev, plat->width, plat->height);
+    if (sc3k_ui_handle_event(ui, city, editable_meta_for_ui(ui, meta), cmd, &ev, plat->width, plat->height) &&
+        cmd->cmd_kind == 0)
+        apply_pending_ui_tool(plat, ui, input, cmd);
     if (ui->ctrl.menu_open || ui->ctrl.attach_open) {
         ui->ctrl.radial_open = false;
         if (input) input->radial_open = false;
@@ -923,6 +952,7 @@ bool sc3k_platform_poll_interactive(
         case SDL_EVENT_WINDOW_CLOSE_REQUESTED: ui->quit_requested = true; break;
         case SDL_EVENT_WINDOW_MOUSE_LEAVE:
             plat->has_mouse = false;
+            ui->ctrl.has_hover = false;
             if (!input || !input->dragging) clear_cursor = true;
             break;
         case SDL_EVENT_WINDOW_FOCUS_LOST:
@@ -930,6 +960,7 @@ bool sc3k_platform_poll_interactive(
         case SDL_EVENT_WINDOW_MINIMIZED:
             plat->window_unfocused = true;
             plat->has_mouse = false;
+            ui->ctrl.has_hover = false;
             plat->mid_btn_down = false;
             plat->mid_drag_dist = 0.0f;
             plat->pan_btn_mask = 0;
@@ -1002,15 +1033,24 @@ bool sc3k_platform_poll_interactive(
                                        .source_device = SC3K_INPUT_MOUSE_KB, .x = sx, .y = sy };
                 if (ui->show_debug_hud &&
                     sc3k_ui_handle_event(ui, city, editable_meta_for_ui(ui, meta), &cmd, &ev, plat->width, plat->height)) {
+                    apply_pending_ui_tool(plat, ui, input, &cmd);
                     if (ui_modal_open(ui)) cancel_active_drag(plat, ui, input);
                     break;
                 }
-                if (ui_modal_open(ui) || point_over_hud(ui, plat, sx, sy) || (input && input->dragging)) {
+                if (ui_modal_open(ui) || point_over_hud(ui, plat, sx, sy) ||
+                    (input && input->dragging && !ui->ctrl.query_mode)) {
                     if (!input || !input->dragging) clear_cursor = true;
                     break;
                 }
-                if (input && render && city &&
+                if ((input || ui->ctrl.query_mode) && render && city &&
                     sc3k_render_screen_to_tile(render, city, ui, sx, sy, &x, &y, &view)) {
+                    if (ui->ctrl.query_mode) {
+                        ui->ctrl.query_popup_open = true;
+                        ui->ctrl.query_tile_x = x;
+                        ui->ctrl.query_tile_y = y;
+                        cancel_active_drag(plat, ui, input);
+                        break;
+                    }
                     plat->mouse_dragging = true;
                     plat->has_drag_gamepad = false;
                     plat->touch_count = 0;
@@ -1039,6 +1079,9 @@ bool sc3k_platform_poll_interactive(
             plat->mouse_x = (int)event.motion.x;
             plat->mouse_y = (int)event.motion.y;
             plat->has_mouse = true;
+            ui->ctrl.hover_x = plat->mouse_x;
+            ui->ctrl.hover_y = plat->mouse_y;
+            ui->ctrl.has_hover = true;
             if (event.motion.state & (SDL_BUTTON_RMASK | SDL_BUTTON_MMASK)) {
                 if (!plat->pan_btn_mask) {
                     plat->mouse_pan_view = pointer_camera(ui, plat, event.motion.x, event.motion.y) == &ui->viewports[1];
@@ -1171,6 +1214,7 @@ bool sc3k_platform_poll_interactive(
                                        .source_device = SC3K_INPUT_TOUCH, .x = sx, .y = sy };
                 if (ui->show_debug_hud &&
                     sc3k_ui_handle_event(ui, city, editable_meta_for_ui(ui, meta), &cmd, &ev, plat->width, plat->height)) {
+                    apply_pending_ui_tool(plat, ui, input, &cmd);
                     if (ui_modal_open(ui)) cancel_active_drag(plat, ui, input);
                     break;
                 }
@@ -1179,6 +1223,13 @@ bool sc3k_platform_poll_interactive(
                 add_touch_finger(plat, finger->touchID, finger->fingerID);
                 bool on_map = render && city &&
                     sc3k_render_screen_to_tile(render, city, ui, sx, sy, &x, &y, &view);
+                if (on_map && ui->ctrl.query_mode) {
+                    ui->ctrl.query_popup_open = true;
+                    ui->ctrl.query_tile_x = x;
+                    ui->ctrl.query_tile_y = y;
+                    cancel_active_drag(plat, ui, input);
+                    break;
+                }
                 if (input && on_map) {
                     plat->touch_panning = false;
                     plat->mouse_dragging = false;
@@ -1360,7 +1411,7 @@ bool sc3k_platform_poll_interactive(
     if (stick_x < -1.0f) stick_x = -1.0f;
     if (stick_y > 1.0f) stick_y = 1.0f;
     if (stick_y < -1.0f) stick_y = -1.0f;
-    if (!plat->window_unfocused && !ui->ctrl.menu_open && !ui->ctrl.attach_open && !ui->ctrl.radial_open &&
+    if (!plat->window_unfocused && !ui_modal_open(ui) &&
         (stick_x != 0.0f || stick_y != 0.0f)) {
         uint64_t now = sc3k_monotonic_ns();
         float scale = 1.0f;

@@ -256,8 +256,62 @@ bool sc3k_decode_sprite_blob(const uint8_t *blob, size_t blob_len, sc3k_sprite_t
     if (!blob || blob_len < 20)
         return false;
 
-    // DAT stores 32-bit dimensions and counts the size word in its payload.
     const uint32_t fmt = le32(blob);
+    if (fmt == 2u) {
+        if (blob_len < 24)
+            return false;
+        const uint32_t w = le32(blob + 8), h = le32(blob + 12);
+        const uint32_t pf = le32(blob + 16), comp_len = le32(blob + 20);
+        if (!w || !h || w > 2048 || h > 2048 || (pf != 7u && pf != 3u) ||
+            comp_len <= 4 || comp_len > blob_len - 20 || w > SIZE_MAX / h)
+            return false;
+
+        const size_t src_len = comp_len - 4;
+        const size_t count = (size_t)w * (size_t)h;
+        const size_t bpp = pf == 7u ? 2u : 1u;
+        sc3k_sprite_t sprite = {.width = (uint16_t)w, .height = (uint16_t)h, .format = fmt};
+        if (count > SIZE_MAX / bpp || count > SIZE_MAX / sizeof *sprite.rgba)
+            return false;
+        const size_t expected = count * bpp;
+        uint8_t *unpacked = malloc(expected);
+        if (!unpacked)
+            return false;
+
+        const uint8_t *src = blob + 24;
+        if (refpack_header(src, src_len)) {
+            size_t used = 0;
+            if (!sc3k_refpack_decompress(src, src_len, unpacked, expected, &used) ||
+                used != expected) {
+                free(unpacked);
+                return false;
+            }
+        } else if (src_len == expected) {
+            memcpy(unpacked, src, expected);
+        } else {
+            free(unpacked);
+            return false;
+        }
+
+        sprite.rgba = malloc(count * sizeof *sprite.rgba);
+        if (!sprite.rgba) {
+            free(unpacked);
+            return false;
+        }
+        if (pf == 7u) {
+            for (size_t i = 0; i < count; ++i) {
+                const uint16_t px = le16(unpacked + i * 2);
+                sprite.rgba[i] = px == 0xf81fu ? 0u : expand_pixel(px, true);
+            }
+        } else {
+            for (size_t i = 0; i < count; ++i)
+                sprite.rgba[i] = (uint32_t)unpacked[i] * 0x01010101u;
+        }
+        free(unpacked);
+        *out = sprite;
+        return true;
+    }
+
+    // DAT stores 32-bit dimensions and counts the size word in its payload.
     const uint32_t w = le32(blob + 8), h = le32(blob + 12);
     size_t len = le32(blob + 16);
     if (!w || !h || w > 2048 || h > 2048 || len <= 4 || len > blob_len - 16)

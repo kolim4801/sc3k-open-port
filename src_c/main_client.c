@@ -688,6 +688,7 @@ invalid:
     if (!plat) { fprintf(stderr, "Could not create platform\n"); goto cleanup; }
     pixels = sc3k_platform_framebuffer(plat, &fb_width, &fb_height);
     render = sc3k_render_create(assets, pixels, fb_width, fb_height);
+    ui.assets = assets;
     if (!render) { fprintf(stderr, "Could not create renderer\n"); goto cleanup; }
     ui.city_info = city_info;
     ui.display_population = city_info.population;
@@ -840,6 +841,7 @@ invalid:
         uint64_t last_cursor_ns = 0;
         uint8_t last_cadastral_status[SC3K_GRID_CHUNKS][SC3K_GRID_CHUNKS];
         memcpy(last_cadastral_status, front->cadastral_status, sizeof(last_cadastral_status));
+        if (!headless && !gate && !bench && !bench_m6) ui.show_debug_hud = true;
         if (hud) ui.show_debug_hud = true;
 
         if (headless) {

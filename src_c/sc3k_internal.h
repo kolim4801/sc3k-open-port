@@ -320,6 +320,15 @@ typedef struct {
     int attach_focus;
     sc3k_player_attach_req_t attach_draft;
     bool attach_confirmed;
+    int8_t active_drawer;            /* -1 = none, 0..8 = open sidebar drawer */
+    uint8_t active_tool_cmd;
+    uint16_t active_tool_subtype;
+    bool tool_selection_pending;
+    bool query_mode;
+    bool query_popup_open;
+    uint16_t query_tile_x, query_tile_y;
+    int32_t hover_x, hover_y;
+    bool has_hover;
 } sc3k_ui_ctrl_t;
 
 typedef enum {
@@ -341,6 +350,7 @@ typedef struct {
 
 struct sc3k_ui_state {
     sc3k_ui_ctrl_t ctrl;
+    sc3k_assets_t *assets;
     sc3k_poll_edit_t last_meta_edit;
     sc3k_viewport_cam_t viewports[2];
     sc3k_split_layout_t split_layout;
@@ -375,6 +385,7 @@ sc3k_ui_ctrl_t *sc3k_ui_get_ctrl(sc3k_ui_state_t *ui);
 void sc3k_ui_init_state(sc3k_ui_state_t *ui, sc3k_world_meta_t *meta, int fb_w, int fb_h, float display_scale);
 float sc3k_ui_compute_scale(int fb_w, int fb_h, float display_scale);
 float sc3k_ui_effective_font_pt(const sc3k_ui_state_t *ui, int fb_w, int fb_h);
+bool sc3k_ui_point_over_hud(const sc3k_ui_state_t *ui, int fb_w, int fb_h, int sx, int sy);
 bool sc3k_ui_handle_event(sc3k_ui_state_t *ui, sc3k_city_state_t *city, sc3k_world_meta_t *meta, sc3k_tool_command_t *out_cmd, const sc3k_ui_event_t *ev, int fb_w, int fb_h);
 bool sc3k_ui_layout_rects(const sc3k_ui_state_t *ui, int fb_w, int fb_h, sc3k_ui_rect_t *tab_rects_6, sc3k_ui_rect_t *item_dec_rects, sc3k_ui_rect_t *item_inc_rects, size_t max_items, sc3k_ui_rect_t *menu_btn, sc3k_ui_rect_t *confirm_btn);
 void sc3k_ui_update_ticker(sc3k_ui_state_t *ui, const sc3k_city_state_t *city, const sc3k_world_meta_t *meta, uint32_t dt_ms);

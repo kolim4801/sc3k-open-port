@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #if defined(__SANITIZE_ADDRESS__)
 const char *__asan_default_options(void);
@@ -45,6 +46,54 @@ static bool test_codecs(void)
     CHECK(!sc3k_minilzo_decompress(lzo, sizeof lzo - 1, out, sizeof out, &n));
     CHECK(!sc3k_minilzo_decompress(lzo, sizeof lzo, out, 6, &n));
     CHECK(!sc3k_minilzo_decompress(bad_lzo, sizeof bad_lzo, out, sizeof out, &n));
+    return true;
+}
+
+static bool test_ui_bitmaps(void)
+{
+    const uint8_t rgb565[] = {
+        2, 0, 0, 0, 0, 0, 0, 0,
+        2, 0, 0, 0, 2, 0, 0, 0, 7, 0, 0, 0, 19, 0, 0, 0,
+        0x10, 0xfb, 0, 0, 8, 0xe1, 0x1f, 0xf8, 0x00, 0xf8, 0xe0, 0x07, 0x1f, 0x00, 0xfc
+    };
+    const uint8_t grayscale[] = {
+        2, 0, 0, 0, 0, 0, 0, 0,
+        3, 0, 0, 0, 1, 0, 0, 0, 3, 0, 0, 0, 7, 0, 0, 0,
+        0x00, 0x80, 0xff
+    };
+    const uint32_t colors[] = {0u, 0xff0000ffu, 0xff00ff00u, 0xffff0000u};
+    const uint32_t shades[] = {0u, 0x80808080u, 0xffffffffu};
+    sc3k_sprite_t sprite;
+
+    CHECK(sc3k_decode_sprite_blob(rgb565, sizeof rgb565, &sprite));
+    bool matches = sprite.width == 2 && sprite.height == 2 && sprite.format == 2 &&
+                   memcmp(sprite.rgba, colors, sizeof colors) == 0;
+    sc3k_sprite_free(&sprite);
+    CHECK(matches);
+
+    CHECK(sc3k_decode_sprite_blob(grayscale, sizeof grayscale, &sprite));
+    matches = sprite.width == 3 && sprite.height == 1 && sprite.format == 2 &&
+              memcmp(sprite.rgba, shades, sizeof shades) == 0;
+    sc3k_sprite_free(&sprite);
+    CHECK(matches);
+    return true;
+}
+
+static bool test_ui_bitmap_assets(void)
+{
+    const char *data_dir = "/srv/storage/games/simcity-3000-unlimited";
+    if (access(data_dir, R_OK | X_OK) != 0)
+        return true;
+
+    sc3k_assets_t *assets = sc3k_assets_open(data_dir);
+    CHECK(assets);
+    const sc3k_sprite_t *first = sc3k_assets_get_sprite_tgi(assets, 0x01024768u, 0x62b9da24u, 0x82790741u);
+    const sc3k_sprite_t *second = sc3k_assets_get_sprite_tgi(assets, 0x02f78c6du, 0x62b9da24u, 0x0000ffffu);
+    const bool first_matches = first && first->width == 824 && first->height == 64;
+    const bool second_matches = second && second->width == 96 && second->height == 417;
+    sc3k_assets_close(assets);
+    CHECK(first_matches);
+    CHECK(second_matches);
     return true;
 }
 
@@ -523,7 +572,7 @@ int main(int argc, char **argv)
     bool passed;
 
     adainit();
-    passed = test_codecs();
+    passed = test_codecs() && test_ui_bitmaps() && test_ui_bitmap_assets();
     if (passed && snprintf(path, sizeof path, "%s/Apps/Res", data_dir) >= (int)sizeof path)
         passed = false;
     if (passed && stat(path, &st) == 0 && S_ISDIR(st.st_mode)) {

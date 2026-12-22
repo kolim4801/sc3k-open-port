@@ -2,6 +2,7 @@
 
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <inttypes.h>
 
@@ -38,6 +39,7 @@ void sc3k_ui_init_state(sc3k_ui_state_t *ui, sc3k_world_meta_t *meta, int w, int
 {
     if (!ui) return;
     memset(&ui->ctrl, 0, sizeof(ui->ctrl));
+    ui->ctrl.active_drawer = -1;
     if (ui->sim_speed == 0) ui->sim_speed = 1;
     ui->ctrl.initialized = true;
     ui->ctrl.active_panel = SC3K_PANEL_TAXES;
@@ -52,6 +54,141 @@ void sc3k_ui_init_state(sc3k_ui_state_t *ui, sc3k_world_meta_t *meta, int w, int
     ui->ctrl.trade_draft.max_units_per_month = 100;
     ui->ctrl.trade_draft.price_per_unit = 10;
     sc3k_ui_update_ticker(ui, NULL, meta, 0);
+}
+
+static bool hit(sc3k_ui_rect_t r, int x, int y)
+{
+    return r.w > 0 && r.h > 0 && x >= r.x && y >= r.y &&
+        (int64_t)x < (int64_t)r.x + r.w && (int64_t)y < (int64_t)r.y + r.h;
+}
+
+enum { PILL_COUNT = 9, OPTIONS_PILL = 8, MAX_DRAWER_ITEMS = 7 };
+enum { PAUSE_BTN, PLAY_BTN, SPEED_BTN, QUERY_BTN, DOCK_BUTTONS };
+enum { ZOOM_IN, ZOOM_OUT, ROTATE_LEFT, ROTATE_RIGHT, LAYERS, MAP_BUTTONS };
+
+typedef struct {
+    const char *label;
+    uint8_t cmd;
+    uint16_t subtype;
+    uint32_t overlay;
+    sc3k_ui_panel_id_t panel;
+    bool query;
+    uint32_t icon;
+} drawer_item_t;
+
+typedef struct {
+    int count;
+    drawer_item_t items[MAX_DRAWER_ITEMS];
+} drawer_t;
+
+static const drawer_t drawers[PILL_COUNT] = {
+    {.count = 4, .items = {{.label="Trees", .cmd=SC3K_CMD_TERRAFORM, .subtype=4, .icon=0x2001u}, { .label="Water", .cmd=SC3K_CMD_TERRAFORM, .subtype=3, .icon=0x2002u},
+         {.label="Clear", .cmd=SC3K_CMD_BULLDOZE_RECT, .icon=0x2006u}, {.label="Undo", .cmd=SC3K_CMD_UNDO_LAST, .icon=0x2005u}}},
+    {.count = 4, .items = {{.label="Res", .cmd=SC3K_CMD_PAINT_RECT, .subtype=1, .icon=0x3001u}, {.label="Com", .cmd=SC3K_CMD_PAINT_RECT, .subtype=2, .icon=0x3002u},
+         {.label="Ind", .cmd=SC3K_CMD_PAINT_RECT, .subtype=3, .icon=0x3003u},
+         {.label="Clear", .cmd=SC3K_CMD_BULLDOZE_RECT, .icon=0x3008u}}},
+    {.count = 3, .items = {{.label="Road", .cmd=SC3K_CMD_BUILD_LINE, .subtype=SC3K_ROAD_STREET, .icon=0x4001u},
+         {.label="Hwy", .cmd=SC3K_CMD_BUILD_LINE, .subtype=SC3K_ROAD_HIGHWAY, .icon=0x4002u},
+         {.label="Clear", .cmd=SC3K_CMD_BULLDOZE_RECT, .icon=0x400au}}},
+    {.count = 3, .items = {{.label="Power", .cmd=SC3K_CMD_PLACE_BUILDING, .subtype=0x3001, .icon=0x5002u}, {.label="Pump", .cmd=SC3K_CMD_PLACE_BUILDING, .subtype=0x3002, .icon=0x5009u},
+         {.label="Clear", .cmd=SC3K_CMD_BULLDOZE_RECT, .icon=0x500bu}}},
+    {.count = 5, .items = {{.label="Police", .cmd=SC3K_CMD_PLACE_BUILDING, .subtype=0x3003, .icon=0x6002u}, {.label="Fire", .cmd=SC3K_CMD_PLACE_BUILDING, .subtype=0x3004, .icon=0x6003u},
+         {.label="Care", .cmd=SC3K_CMD_PLACE_BUILDING, .subtype=0x3005, .icon=0x6004u}, {.label="Edu", .cmd=SC3K_CMD_PLACE_BUILDING, .subtype=0x3006, .icon=0x6006u},
+         {.label="Clear", .cmd=SC3K_CMD_BULLDOZE_RECT, .icon=0x600au}}},
+    {.count = 2, .items = {{.label="Smog", .overlay=SC3K_OVERLAY_POLLUTION, .icon=0xa001u},
+         {.label="Flow", .overlay=SC3K_OVERLAY_TRAFFIC, .icon=0xa003u}}},
+    {0},
+    {.count = 7, .items = {{.label="Taxes", .panel=SC3K_PANEL_TAXES, .icon=0x8001u},
+         {.label="Dist.", .panel=SC3K_PANEL_DISTRICTS, .icon=0x8002u}, {.label="Trade", .panel=SC3K_PANEL_TRADE, .icon=0x8003u},
+         {.label="Flow", .overlay=SC3K_OVERLAY_TRAFFIC, .icon=0x8004u}, {.label="Value", .overlay=SC3K_OVERLAY_LAND_VALUE, .icon=0x8005u},
+         {.label="Smog", .overlay=SC3K_OVERLAY_POLLUTION, .icon=0x8010u}, {.label="Query", .query=true, .icon=0x8011u}}}
+};
+
+static const uint32_t overlay_presets[] = {0, SC3K_OVERLAY_TRAFFIC, SC3K_OVERLAY_LAND_VALUE,
+    SC3K_OVERLAY_POLLUTION, SC3K_OVERLAY_CONTOURS, SC3K_OVERLAY_BORDERS};
+
+typedef struct {
+    sc3k_ui_rect_t sidebar, pills[PILL_COUNT], drawer, tools[MAX_DRAWER_ITEMS];
+    sc3k_ui_rect_t dock, ticker, fields[4], dock_buttons[DOCK_BUTTONS];
+    sc3k_ui_rect_t map, map_buttons[MAP_BUTTONS], rci, news;
+} hud_layout_t;
+
+static hud_layout_t hud_layout(int w, int h, int active_drawer)
+{
+    static const int pill_y[] = {3, 39, 75, 111, 147, 219, 291, 327, 363};
+    hud_layout_t hud = {0};
+    int sidebar_h = clamp_int(h - 164, 0, h);
+    int panel_h = clamp_int(sidebar_h, 0, 417);
+    int sidebar_x = clamp_int(w - 96, 0, w);
+    int panel_y = (sidebar_h - panel_h) / 2;
+    int pill_x = clamp_int(sidebar_x + 33, sidebar_x, w - 1);
+    hud.sidebar = (sc3k_ui_rect_t){sidebar_x, 0, w - sidebar_x, sidebar_h};
+    for (int i = 0; i < PILL_COUNT; ++i) {
+        int top = pill_y[i] * panel_h / 417;
+        int bottom = (pill_y[i] + 32) * panel_h / 417;
+        hud.pills[i] = (sc3k_ui_rect_t){pill_x, panel_y + top,
+            clamp_int(w - pill_x, 1, 56), clamp_int(bottom - top, 1, 32)};
+    }
+
+    if (active_drawer >= 0 && active_drawer < PILL_COUNT && drawers[active_drawer].count) {
+        int count = drawers[active_drawer].count;
+        int bottom = clamp_int(h - 172, 0, h);
+        int top = bottom > 16 ? 8 : 0;
+        int step = clamp_int((bottom - top - 4) / count, 0, 36);
+        int height = step * count + 4;
+        if (step > 0 && sidebar_x >= 42) {
+            int y = clamp_int(hud.pills[active_drawer].y, top, bottom - height);
+            hud.drawer = (sc3k_ui_rect_t){sidebar_x - 42, y, 42, height};
+            for (int i = 0; i < count; ++i)
+                hud.tools[i] = (sc3k_ui_rect_t){sidebar_x - 39, y + 2 + i * step, 36, step};
+        }
+    }
+
+    int mx = w - 160, my = h - 164;
+    hud.map = (sc3k_ui_rect_t){mx, my, 160, 164};
+    hud.map_buttons[ZOOM_IN] = (sc3k_ui_rect_t){mx + 14, my + 100, 26, 29};
+    hud.map_buttons[ZOOM_OUT] = (sc3k_ui_rect_t){mx + 119, my + 100, 26, 29};
+    hud.map_buttons[ROTATE_LEFT] = (sc3k_ui_rect_t){mx + 34, my + 120, 26, 29};
+    hud.map_buttons[ROTATE_RIGHT] = (sc3k_ui_rect_t){mx + 99, my + 120, 26, 29};
+    hud.map_buttons[LAYERS] = (sc3k_ui_rect_t){mx + 118, my + 4, 36, 35};
+    hud.rci = (sc3k_ui_rect_t){mx - 41, h - 88, 41, 88};
+    hud.news = (sc3k_ui_rect_t){mx - 39, h - 87, 33, 30};
+
+    int dock_w = clamp_int(w - 200, 0, w);
+    int dock_x = clamp_int(dock_w - 824, 0, dock_w), dock_y = h - 64;
+    int controls_w = clamp_int(dock_w, 0, 112);
+    int controls_x = dock_w - controls_w;
+    hud.dock = (sc3k_ui_rect_t){0, dock_y, dock_w, 64};
+    hud.dock_buttons[PAUSE_BTN] = (sc3k_ui_rect_t){controls_x, dock_y + 4, 22 * controls_w / 112, 22};
+    hud.dock_buttons[PLAY_BTN] = (sc3k_ui_rect_t){controls_x + 28 * controls_w / 112,
+        dock_y + 4, 26 * controls_w / 112, 22};
+    hud.dock_buttons[SPEED_BTN] = (sc3k_ui_rect_t){controls_x + 3 * controls_w / 112,
+        dock_y + 29, 48 * controls_w / 112, 23};
+    hud.dock_buttons[QUERY_BTN] = (sc3k_ui_rect_t){controls_x + 62 * controls_w / 112,
+        dock_y + 7, 40 * controls_w / 112, 39};
+    if (controls_x > 7) {
+        int field_w = controls_x - dock_x;
+        hud.ticker = (sc3k_ui_rect_t){7, dock_y + 5, controls_x - 7 - field_w * 7 / 712, 17};
+        const int edges[][2] = {{8, 367}, {371, 480}, {485, 633}, {638, 704}};
+        for (int i = 0; i < 4; ++i) {
+            int left = i == 0 ? 8 : dock_x + edges[i][0] * field_w / 712;
+            int right = dock_x + edges[i][1] * field_w / 712;
+            hud.fields[i] = (sc3k_ui_rect_t){left, dock_y + 24, right - left, 20};
+        }
+    }
+    return hud;
+}
+
+bool sc3k_ui_point_over_hud(const sc3k_ui_state_t *ui, int fb_w, int fb_h, int sx, int sy)
+{
+    if (sx < 0 || sx >= fb_w || sy < 0 || sy >= fb_h) return false;
+    const sc3k_ui_ctrl_t *c = ui ? &ui->ctrl : NULL;
+    if (c && (c->menu_open || c->attach_open || c->query_popup_open)) return true;
+    if (sx >= fb_w - 96 || (sy >= fb_h - 164 && sx >= fb_w - 160) ||
+        (sy >= fb_h - 64 && sx < fb_w - 160) ||
+        (sy >= fb_h - 88 && sx >= fb_w - 201)) return true;
+    return c && c->initialized && c->active_drawer >= 0 &&
+        hit(hud_layout(fb_w, fb_h, c->active_drawer).drawer, sx, sy);
 }
 
 static void adjust_item(sc3k_ui_state_t *ui, sc3k_city_state_t *city, sc3k_world_meta_t *meta, int idx, int delta)
@@ -156,6 +293,40 @@ static void adjust_item(sc3k_ui_state_t *ui, sc3k_city_state_t *city, sc3k_world
     }
 }
 
+static int ui_text_cell(const sc3k_ui_state_t *ui, int w, int h);
+static sc3k_ui_rect_t main_modal_rect(const sc3k_ui_state_t *ui, int w, int h);
+static sc3k_ui_rect_t query_modal_rect(const sc3k_ui_state_t *ui, int w, int h);
+
+static sc3k_ui_rect_t centered_modal(int w, int h, int max_w, int max_h)
+{
+    int mw = clamp_int(w, 0, max_w), mh = clamp_int(h, 0, max_h);
+    return (sc3k_ui_rect_t){(w - mw) / 2, (h - mh) / 2, mw, mh};
+}
+
+static int ui_text_cell(const sc3k_ui_state_t *ui, int w, int h)
+{
+    return clamp_int((int)(sc3k_ui_effective_font_pt(ui, w, h) / 12.0f + 0.5f), 1, 2);
+}
+static sc3k_ui_rect_t main_modal_rect(const sc3k_ui_state_t *ui, int w, int h)
+{
+    int ms = ui_text_cell(ui, w, h);
+    return centered_modal(w, h, 520 * ms, 440 * ms);
+}
+static sc3k_ui_rect_t query_modal_rect(const sc3k_ui_state_t *ui, int w, int h)
+{
+    int ms = ui_text_cell(ui, w, h);
+    return centered_modal(w, h, 320 * ms, 200 * ms);
+}
+
+static sc3k_ui_rect_t modal_confirm(sc3k_ui_rect_t modal)
+{
+    int margin = modal.w >= 32 && modal.h >= 32 ? 8 : 0;
+    int size = clamp_int(modal.h - margin, 1, 36);
+    size = clamp_int(modal.w - margin, 1, size);
+    return (sc3k_ui_rect_t){modal.x + modal.w - size - margin,
+        modal.y + modal.h - size - margin, size, size};
+}
+
 bool sc3k_ui_layout_rects(const sc3k_ui_state_t *ui, int w, int h, sc3k_ui_rect_t *tabs, sc3k_ui_rect_t *dec, sc3k_ui_rect_t *inc, size_t max, sc3k_ui_rect_t *menu, sc3k_ui_rect_t *confirm)
 {
     if (tabs) memset(tabs, 0, 6 * sizeof(*tabs));
@@ -164,31 +335,51 @@ bool sc3k_ui_layout_rects(const sc3k_ui_state_t *ui, int w, int h, sc3k_ui_rect_
     if (menu) *menu = (sc3k_ui_rect_t){0};
     if (confirm) *confirm = (sc3k_ui_rect_t){0};
     if (!ui || w <= 0 || h <= 0) return false;
-    int mx = w > 12 ? 12 : 0, my = h > 10 ? 10 : 0;
-    int mh = clamp_int(h - my, 0, 32), mw = clamp_int(w - mx, 0, 80);
-    if (menu) *menu = (sc3k_ui_rect_t){mx, my, mw, mh};
-    int tx = mx + mw + 4, tw = w > tx ? (w - tx) / 6 : 0, ty = my;
-    if (tw < 20) { tx = 0; tw = w / 6; ty = clamp_int(my + mh, 0, h); }
-    int th = clamp_int(h - ty, 0, 32);
-    if (tabs) for (int i = 0; i < 6; ++i) tabs[i] = (sc3k_ui_rect_t){tx + i * tw, ty, tw, th};
-    int top = clamp_int(ty + th + 4, 64, h > 64 ? h : 64);
-    int bottom = h > 40 ? h - 40 : 0;
-    int count = count_items(ui->ctrl.active_panel);
-    int available = bottom > top ? bottom - top : 0;
-    int row = count ? available / (count + 1) : 0;
-    if (row > 40) row = 40;
-    int panel_w = w > 24 ? w - 24 : w;
-    if (panel_w > 640) panel_w = 640;
-    int left = w > 24 ? 12 : 0, half = panel_w / 2;
-    for (int i = 0; i < count && (size_t)i < max; ++i) {
-        if (dec) dec[i] = (sc3k_ui_rect_t){left, top + i * row, half, row};
-        if (inc) inc[i] = (sc3k_ui_rect_t){left + half, top + i * row, panel_w - half, row};
+    if (menu) *menu = hud_layout(w, h, -1).pills[OPTIONS_PILL];
+    int ms = ui_text_cell(ui, w, h);
+    sc3k_ui_rect_t modal = main_modal_rect(ui, w, h);
+    if (confirm) *confirm = modal_confirm(modal);
+    int pad = modal.w >= 32 ? 8 : 0;
+    int left = modal.x + pad, inner_w = modal.w - 2 * pad;
+    int tab_y = clamp_int(modal.h / 6, 0, 32 * ms), tab_h = clamp_int(modal.h / 8, 1, 26 * ms);
+    int gap = inner_w >= 48 ? 4 : 0;
+    if (tabs) for (int i = 0; i < 6; ++i) {
+        int x = inner_w * i / 6;
+        int tw = inner_w * (i + 1) / 6 - x - gap;
+        tabs[i] = (sc3k_ui_rect_t){left + x, modal.y + tab_y, clamp_int(tw, 1, inner_w), tab_h};
     }
-    if (confirm && row > 0) *confirm = (sc3k_ui_rect_t){left + half, top + count * row, panel_w - half, row};
+    int row_y = clamp_int(tab_y + tab_h + 4, 0, modal.h - 1);
+    int footer_h = clamp_int(modal.h / 6, 0, 60 * ms);
+    int row_max = 22 * ms;
+    int row_space = clamp_int(modal.h - row_y - footer_h, 1, 14 * row_max);
+    int half = inner_w / 2;
+    for (int i = 0; i < 14 && (size_t)i < max; ++i) {
+        int y = row_y + row_space * i / 14;
+        int rh = clamp_int(row_y + row_space * (i + 1) / 14 - y, 1, row_max);
+        if (dec) dec[i] = (sc3k_ui_rect_t){left, modal.y + y, clamp_int(half, 1, inner_w), rh};
+        if (inc) inc[i] = (sc3k_ui_rect_t){left + half, modal.y + y, inner_w - half, rh};
+    }
     return true;
 }
-static bool hit(sc3k_ui_rect_t r, int x, int y)
-{ return r.w > 0 && r.h > 0 && x >= r.x && y >= r.y && (int64_t)x < (int64_t)r.x + r.w && (int64_t)y < (int64_t)r.y + r.h; }
+
+static int map_size(const sc3k_world_meta_t *meta)
+{
+    return meta && meta->active_map_size ? clamp_int(meta->active_map_size, 1, SC3K_MAX_SIZE) : 256;
+}
+
+/* Invert the minimap projection using the slopes above and below its widest row. */
+static bool minimap_tile(sc3k_ui_rect_t map, int sx, int sy, int n, int *x, int *z)
+{
+    if (!hit(map, sx, sy)) return false;
+    int dy = sy - map.y - 70;
+    int dx = sx - map.x - 80;
+    int rise = dy < 0 ? 56 : 72;
+    if (abs(dx) * rise + abs(dy) * 67 > 67 * rise) return false;
+    int denominator = 2 * 67 * rise;
+    if (x) *x = clamp_int((67 * (rise + dy) - dx * rise) * n / denominator, 0, n - 1);
+    if (z) *z = clamp_int((67 * (rise + dy) + dx * rise) * n / denominator, 0, n - 1);
+    return true;
+}
 
 static void update_device(sc3k_ui_ctrl_t *c, const sc3k_ui_event_t *ev)
 {
@@ -368,6 +559,19 @@ bool sc3k_ui_handle_event(sc3k_ui_state_t *ui, sc3k_city_state_t *city, sc3k_wor
     ui->last_meta_edit.kind = SC3K_POLL_EDIT_NONE;
     sc3k_ui_ctrl_t *c = &ui->ctrl;
     if (c->attach_open) return sc3k_ui_attach_handle_event(ui, city, meta, ev, w, h);
+    if (c->query_popup_open) {
+        if (ev->kind == SC3K_UI_EV_BACK || ev->kind == SC3K_UI_EV_ACCEPT) {
+            c->query_popup_open = false;
+            return true;
+        }
+        if (ev->kind == SC3K_UI_EV_TOUCH_TAP || ev->kind == SC3K_UI_EV_MOUSE_CLICK) {
+            sc3k_ui_rect_t qmodal = query_modal_rect(ui, w, h);
+            if (hit(modal_confirm(qmodal), ev->x, ev->y) || !hit(qmodal, ev->x, ev->y))
+                c->query_popup_open = false;
+            return true;
+        }
+        return true;
+    }
     update_device(c, ev);
     if (!count_items(c->active_panel)) c->active_panel = SC3K_PANEL_TAXES;
     int count = count_items(c->active_panel);
@@ -380,7 +584,11 @@ bool sc3k_ui_handle_event(sc3k_ui_state_t *ui, sc3k_city_state_t *city, sc3k_wor
         c->focus_index = wrap(c->focus_index + (ev->kind == SC3K_UI_EV_NAV_DOWN ? 1 : -1), count); return true;
     case SC3K_UI_EV_NAV_LEFT: case SC3K_UI_EV_NAV_RIGHT: case SC3K_UI_EV_ACCEPT:
         adjust_item(ui, city, meta, c->focus_index, ev->kind == SC3K_UI_EV_NAV_LEFT ? -1 : 1); return true;
-    case SC3K_UI_EV_BACK: if (c->radial_open) c->radial_open = false; else c->menu_open = false; return true;
+    case SC3K_UI_EV_BACK:
+        if (c->radial_open) c->radial_open = false;
+        else if (c->active_drawer >= 0) c->active_drawer = -1;
+        else c->menu_open = false;
+        return true;
     case SC3K_UI_EV_RADIAL_TOGGLE: c->radial_open = !c->radial_open; return true;
     case SC3K_UI_EV_RADIAL_PICK:
         c->radial_cat = (uint8_t)ev->x; c->radial_item = (uint8_t)ev->y;
@@ -390,13 +598,53 @@ bool sc3k_ui_handle_event(sc3k_ui_state_t *ui, sc3k_city_state_t *city, sc3k_wor
     case SC3K_UI_EV_TOUCH_TAP: case SC3K_UI_EV_MOUSE_CLICK: {
         sc3k_ui_rect_t tabs[6], dec[14], inc[14], menu, confirm;
         if (!sc3k_ui_layout_rects(ui, w, h, tabs, dec, inc, 14, &menu, &confirm)) return false;
-        if (hit(menu, ev->x, ev->y)) { c->menu_open = !c->menu_open; return true; }
-        for (int i = 0; i < 6; ++i) if (hit(tabs[i], ev->x, ev->y)) { c->active_panel = (sc3k_ui_panel_id_t)(i + 1); c->menu_open = true; c->focus_index = 0; return true; }
         if (c->menu_open) {
             if (hit(confirm, ev->x, ev->y)) { c->menu_open = false; return true; }
+            for (int i = 0; i < 6; ++i) if (hit(tabs[i], ev->x, ev->y)) { c->active_panel = (sc3k_ui_panel_id_t)(i + 1); c->focus_index = 0; return true; }
             for (int i = 0; i < count; ++i) if (hit(dec[i], ev->x, ev->y) || hit(inc[i], ev->x, ev->y)) { c->focus_index = i; adjust_item(ui, city, meta, i, hit(dec[i], ev->x, ev->y) ? -1 : 1); return true; }
+            return true;
         }
-        return false;
+        hud_layout_t hl = hud_layout(w, h, c->active_drawer);
+        for (int i = 0; i < PILL_COUNT; ++i) if (hit(hl.pills[i], ev->x, ev->y)) {
+            if (i == OPTIONS_PILL) { c->menu_open = !c->menu_open; c->active_drawer = -1; }
+            else if (i == 6) { c->active_panel = SC3K_PANEL_TAXES; c->menu_open = true; c->active_drawer = -1; }
+            else c->active_drawer = c->active_drawer == i ? -1 : (int8_t)i;
+            return true;
+        }
+        if (c->active_drawer >= 0 && hit(hl.drawer, ev->x, ev->y)) {
+            bool hit_drawer = hit(hl.drawer, ev->x, ev->y);
+            const drawer_item_t *item = NULL;
+            for (int j = 0; j < drawers[c->active_drawer].count; ++j)
+                if (hit(hl.tools[j], ev->x, ev->y)) { item = &drawers[c->active_drawer].items[j]; break; }
+            if (item) {
+                if (item->panel != SC3K_PANEL_NONE) { c->active_panel = item->panel; c->menu_open = true; c->active_drawer = -1; return true; }
+                else if (item->overlay != 0) { ui->viewports[0].overlay_mask ^= item->overlay; return true; }
+                else if (item->query) { c->query_mode = !c->query_mode; c->active_drawer = -1; return true; }
+                else { c->active_tool_cmd = item->cmd; c->active_tool_subtype = item->subtype; c->tool_selection_pending = true; c->query_mode = false; c->active_drawer = -1; return true; }
+            }
+            if (hit_drawer) return true;
+        }
+        if (hit(hl.dock_buttons[PAUSE_BTN], ev->x, ev->y)) ui->sim_paused = true;
+        else if (hit(hl.dock_buttons[PLAY_BTN], ev->x, ev->y)) ui->sim_paused = false;
+        else if (hit(hl.dock_buttons[SPEED_BTN], ev->x, ev->y)) { ui->sim_speed = (ui->sim_speed % 3u) + 1u; ui->sim_paused = false; }
+        else if (hit(hl.dock_buttons[QUERY_BTN], ev->x, ev->y)) c->query_mode = !c->query_mode;
+        else if (hit(hl.map_buttons[ZOOM_IN], ev->x, ev->y)) ui->viewports[0].zoom = (uint8_t)clamp_int(ui->viewports[0].zoom + 1, 0, 4);
+        else if (hit(hl.map_buttons[ZOOM_OUT], ev->x, ev->y)) ui->viewports[0].zoom = (uint8_t)clamp_int(ui->viewports[0].zoom - 1, 0, 4);
+        else if (hit(hl.map_buttons[ROTATE_LEFT], ev->x, ev->y)) ui->viewports[0].rot = (uint8_t)((ui->viewports[0].rot + 3u) & 3u);
+        else if (hit(hl.map_buttons[ROTATE_RIGHT], ev->x, ev->y)) ui->viewports[0].rot = (uint8_t)((ui->viewports[0].rot + 1u) & 3u);
+        else if (hit(hl.map_buttons[LAYERS], ev->x, ev->y)) {
+            size_t preset = 0;
+            while (preset + 1 < sizeof(overlay_presets) / sizeof(overlay_presets[0]) && overlay_presets[preset] != ui->viewports[0].overlay_mask) ++preset;
+            ui->viewports[0].overlay_mask = overlay_presets[(preset + 1) % (sizeof(overlay_presets) / sizeof(overlay_presets[0]))];
+        } else if (hit(hl.news, ev->x, ev->y)) { c->active_panel = SC3K_PANEL_TOOLS; c->menu_open = true; c->active_drawer = -1; return true; }
+        else {
+            int tx, tz;
+            if (minimap_tile(hl.map, ev->x, ev->y, map_size(meta), &tx, &tz)) {
+                ui->viewports[0].cam_x = (float)tx + 0.5f;
+                ui->viewports[0].cam_z = (float)tz + 0.5f;
+            }
+        }
+        return sc3k_ui_point_over_hud(ui, w, h, ev->x, ev->y);
     }
     default: return false;
     }
@@ -575,11 +823,22 @@ static const uint8_t letters[36][5] = {
 static void glyph(unsigned char ch, uint8_t out[5])
 {
     memset(out, 0, 5);
-    if (ch >= 'a' && ch <= 'z') ch = (unsigned char)(ch - 'a' + 'A');
+    /* Lowercase glyphs are deliberately designed at the same 5x7 grid size. */
+    static const uint8_t lower[26][5] = {
+      {0,56,68,68,124},{127,72,68,68,56},{56,68,68,68,40},{56,68,68,72,127},
+      {56,84,84,84,24},{8,126,9,1,2},{24,164,164,164,124},{127,8,4,4,120},
+      {0,68,125,64,0},{64,128,132,125,0},{127,16,40,68,0},{0,65,127,64,0},
+      {124,4,24,4,120},{124,8,4,4,120},{56,68,68,68,56},{252,36,36,36,24},
+      {24,36,36,40,252},{124,8,4,4,8},{72,84,84,84,36},{4,63,68,64,32},
+      {60,64,64,32,124},{28,32,64,32,28},{60,64,48,64,60},{68,40,16,40,68},
+      {28,160,160,160,124},{68,100,84,76,68}
+    };
+    if (ch >= 'a' && ch <= 'z') { memcpy(out, lower[ch - 'a'], 5); return; }
     if (ch >= 'A' && ch <= 'Z') { memcpy(out, letters[ch - 'A'], 5); return; }
     if (ch >= '0' && ch <= '9') { memcpy(out, letters[26 + ch - '0'], 5); return; }
     switch (ch) {
     case '+': out[1]=8; out[2]=28; out[3]=8; break;
+    case '&': out[0]=54; out[1]=73; out[2]=85; out[3]=34; out[4]=80; break;
     case '-': out[1]=out[2]=out[3]=8; break;
     case ':': out[2]=36; break;
     case '/': out[0]=96; out[1]=16; out[2]=8; out[3]=4; out[4]=3; break;
@@ -601,6 +860,28 @@ static void glyph(unsigned char ch, uint8_t out[5])
     default: if (ch != ' ') { out[0]=127; out[1]=65; out[2]=73; out[3]=65; out[4]=127; } break;
     }
 }
+static uint32_t blend(uint32_t bg, uint32_t fg, unsigned a);
+static void box(uint32_t *fb,int w,int h,int x,int y,int bw,int bh,uint32_t color);
+static const sc3k_sprite_t *ui_sprite(const sc3k_ui_state_t *ui, uint32_t type, uint32_t inst)
+{ return ui->assets ? sc3k_assets_get_sprite_tgi(ui->assets, type, 0x62b9da24u, inst) : NULL; }
+static void blit_sprite_sub(uint32_t *fb,int w,int h,const sc3k_sprite_t *sp,int sx,int sy,int sw,int sh,int dx,int dy)
+{
+    if (!sp || !sp->rgba || sw<=0 || sh<=0) return;
+    for(int y=0;y<sh;y++) for(int x=0;x<sw;x++) { int px=sx+x,py=sy+y,xx=dx+x,yy=dy+y;
+        if(px<0||py<0||px>=sp->width||py>=sp->height||xx<0||yy<0||xx>=w||yy>=h) continue;
+        uint32_t p=sp->rgba[(size_t)py*sp->width+px]; unsigned a=p>>24; if(!a)continue;
+        size_t at=(size_t)yy*w+xx; fb[at]=a==255?p:blend(fb[at],p,a);
+    }
+}
+static void blit_sprite_scaled(uint32_t *fb,int w,int h,const sc3k_sprite_t *sp,int sx,int sy,int sw,int sh,sc3k_ui_rect_t d)
+{
+    if(!sp||!sp->rgba||sw<=0||sh<=0||d.w<=0||d.h<=0)return;
+    for(int y=0;y<d.h;y++)for(int x=0;x<d.w;x++){int xx=d.x+x,yy=d.y+y;if(xx<0||yy<0||xx>=w||yy>=h)continue;
+        int px=sx+x*sw/d.w,py=sy+y*sh/d.h;if(px<0||py<0||px>=sp->width||py>=sp->height)continue;
+        uint32_t p=sp->rgba[(size_t)py*sp->width+px];unsigned a=p>>24;if(a)fb[(size_t)yy*w+xx]=a==255?p:blend(fb[(size_t)yy*w+xx],p,a);}
+}
+static void bevel_box(uint32_t *fb,int w,int h,sc3k_ui_rect_t r,uint32_t fill,uint32_t hi,uint32_t lo)
+{ box(fb,w,h,r.x,r.y,r.w,r.h,fill);box(fb,w,h,r.x,r.y,r.w,1,hi);box(fb,w,h,r.x,r.y,1,r.h,hi);box(fb,w,h,r.x,r.y+r.h-1,r.w,1,lo);box(fb,w,h,r.x+r.w-1,r.y,1,r.h,lo); }
 static void box(uint32_t *fb, int w, int h, int x, int y, int bw, int bh, uint32_t color)
 {
     int x0 = clamp_int(x, 0, w), y0 = clamp_int(y, 0, h);
@@ -618,7 +899,63 @@ static uint32_t blend(uint32_t bg, uint32_t fg, unsigned a)
     }
     return result;
 }
-static void text_draw(uint32_t *fb, int w, int h, int x, int y, const char *s, float scale, uint32_t color)
+static void text_draw_clipped(uint32_t *fb,int w,int h,sc3k_ui_rect_t clip,int x,int y,const char *s,uint32_t color)
+{
+    for (; *s && x < w; ++s) {
+        unsigned char ch = (unsigned char)*s;
+        if (ch == 0xC2u && (unsigned char)s[1] == 0xA7u) {
+            ch = 0xA7u;
+            ++s;
+        }
+        uint8_t g[5];
+        glyph(ch, g);
+        for(int py=0;py<7;py++)for(int px=0;px<5;px++)if(g[px]&(1u<<py)){int dx=x+px,dy=y+py;
+            if(dx>=0&&dy>=0&&dx<w&&dy<h&&dx>=clip.x&&dy>=clip.y&&dx<clip.x+clip.w&&dy<clip.y+clip.h)fb[(size_t)dy*w+dx]=color;}
+        if (x > INT32_MAX - 6) break;
+        x += 6;
+    }
+}
+static void text_draw_sharp(uint32_t *fb,int w,int h,int x,int y,const char *s,uint32_t color)
+{ text_draw_clipped(fb,w,h,(sc3k_ui_rect_t){0,0,w,h},x,y,s,color); }
+static int utf8_glyph_count(const char *s)
+{
+    int n = 0;
+    for (; s && *s; ++s) { if ((unsigned char)*s == 0xC2u && (unsigned char)s[1] == 0xA7u) ++s; ++n; }
+    return n;
+}
+static int fit_text_cell(int desired_cell, sc3k_ui_rect_t r, const char *s)
+{
+    int cell = clamp_int(desired_cell, 1, 2), n = utf8_glyph_count(s);
+    while (cell > 1 && (7 * cell > r.h || (n > 0 && (n * 6 - 1) * cell > r.w - 4))) --cell;
+    return cell;
+}
+static void text_draw_clipped_cell(uint32_t *fb, int w, int h, sc3k_ui_rect_t clip,
+                                   int x, int y, const char *s, int cell, uint32_t color)
+{
+    cell = clamp_int(cell, 1, 4);
+    for (; s && *s && x < w; ++s) {
+        unsigned char ch = (unsigned char)*s;
+        if (ch == 0xC2u && (unsigned char)s[1] == 0xA7u) { ch = 0xA7u; ++s; }
+        uint8_t g[5]; glyph(ch, g);
+        for (int py = 0; py < 7; ++py) for (int px = 0; px < 5; ++px) if (g[px] & (1u << py))
+            for (int sy = 0; sy < cell; ++sy) for (int sx = 0; sx < cell; ++sx) {
+                int dx = x + px * cell + sx, dy = y + py * cell + sy;
+                if (dx >= 0 && dy >= 0 && dx < w && dy < h && dx >= clip.x && dy >= clip.y &&
+                    (int64_t)dx < (int64_t)clip.x + clip.w && (int64_t)dy < (int64_t)clip.y + clip.h)
+                    fb[(size_t)dy * (size_t)w + (size_t)dx] = color;
+            }
+        if (x > INT32_MAX - 6 * cell) break;
+        x += 6 * cell;
+    }
+}
+static void text_center_cell(uint32_t *fb, int w, int h, sc3k_ui_rect_t r,
+                             const char *s, int desired_cell, uint32_t color)
+{
+    int cell = fit_text_cell(desired_cell, r, s), n = utf8_glyph_count(s);
+    int tw = n ? (n * 6 - 1) * cell : 0;
+    text_draw_clipped_cell(fb, w, h, r, r.x + (r.w - tw) / 2, r.y + (r.h - 7 * cell) / 2, s, cell, color);
+}
+static void text_draw(uint32_t *fb,int w,int h,int x,int y,const char *s,float scale,uint32_t color)
 {
     int cell = (int)(scale * 2.0f + 0.5f);
     cell = clamp_int(cell, 1, 4);
@@ -633,7 +970,6 @@ static void text_draw(uint32_t *fb, int w, int h, int x, int y, const char *s, f
         for (int py = 0; py < 7 * cell; ++py) for (int px = 0; px < 5 * cell; ++px) {
             int64_t dx = (int64_t)x + px, dy = (int64_t)y + py;
             if (dx < 0 || dy < 0 || dx >= w || dy >= h) continue;
-            /* Signed distance to the union of the glyph's square strokes. */
             float sx = ((float)px + 0.5f) / (float)cell, sy = ((float)py + 0.5f) / (float)cell;
             float best = 100.0f;
             for (int gy = 0; gy < 7; ++gy) for (int gx = 0; gx < 5; ++gx) if (g[gx] & (1u << gy)) {
@@ -656,13 +992,105 @@ static void text_draw(uint32_t *fb, int w, int h, int x, int y, const char *s, f
 }
 
 static void draw_centered_text(uint32_t *fb, int w, int h, sc3k_ui_rect_t r,
-                               const char *label, uint32_t color)
+                               const char *label, int desired_cell, uint32_t color)
 {
-    int glyph_width = (int)strlen(label) * 6 - 1;
-    int cell = clamp_int((r.w - 4) / glyph_width, 0, clamp_int((r.h - 2) / 7, 0, 3));
-    if (cell == 0) return;
-    text_draw(fb, w, h, r.x + (r.w - glyph_width * cell) / 2,
-              r.y + (r.h - 7 * cell) / 2, label, 0.5f * (float)cell, color);
+    text_center_cell(fb, w, h, r, label, desired_cell, color);
+}
+
+static void draw_sidebar(uint32_t *fb,int w,int h,const sc3k_ui_state_t *ui,hud_layout_t hl)
+{
+    uint32_t type=0x02f78c6du; int sh=hl.sidebar.h,px=hl.sidebar.x;
+    for(int y=0;y<sh;y++){uint32_t t=(uint32_t)(y*28/(sh?sh:1));uint32_t col=0xff000000u|((160u+t)<<16)|((178u+t)<<8)|160u;box(fb,w,h,px,y,hl.sidebar.w,1,col);}
+    const sc3k_sprite_t *tile=ui_sprite(ui,0x01024768u,0x0000fffdu);
+    if(tile)for(int y=0;y<sh;y+=64){int bh=sh-y<64?sh-y:64;int bw=hl.sidebar.w<96?hl.sidebar.w:96;blit_sprite_sub(fb,w,h,tile,0,16,bw,bh,px,y);}
+    int panel_h=clamp_int(sh,0,417),panel_y=(sh-panel_h)/2;
+    const sc3k_sprite_t *panel=ui_sprite(ui,type,0x0000ffffu);
+    if(panel)blit_sprite_scaled(fb,w,h,panel,0,0,panel->width,panel->height,(sc3k_ui_rect_t){px,panel_y,hl.sidebar.w,panel_h});
+    static const uint32_t pills[PILL_COUNT]={0x10010000u,0x10020000u,0x10030000u,0x10040000u,0x10050000u,0x10090000u,0x10060000u,0x10070000u,0x10080000u};
+    static const char *const pill_labels[PILL_COUNT]={"Land","Zone","Road","Util","Civic","Emrg","Budg","Data","Menu"}; int cell=ui_text_cell(ui,w,h);
+    for(int i=0;i<PILL_COUNT;i++){bool active=ui->ctrl.active_drawer==i||(ui->ctrl.has_hover&&hit(hl.pills[i],ui->ctrl.hover_x,ui->ctrl.hover_y));const sc3k_sprite_t *sp=ui_sprite(ui,type,pills[i]|(active&&i!=6?5u:1u));if(sp)blit_sprite_scaled(fb,w,h,sp,0,0,sp->width,sp->height,hl.pills[i]);else{bevel_box(fb,w,h,hl.pills[i],active?0xffffe4dcu:0xfffcb2a0u,0xfffff6f4u,0xffb05244u);text_center_cell(fb,w,h,hl.pills[i],pill_labels[i],cell,0xff501c14u);}}
+    int d=ui->ctrl.active_drawer;if(d>=0&&d<PILL_COUNT&&hl.drawer.w>0){bevel_box(fb,w,h,hl.drawer,0xfffcb2a0u,0xffffe4dcu,0xffb05244u);for(int j=0;j<drawers[d].count;j++){const drawer_item_t *it=&drawers[d].items[j];bool sel=(it->cmd!=0&&it->cmd==ui->ctrl.active_tool_cmd&&it->subtype==ui->ctrl.active_tool_subtype)||(it->overlay!=0&&(ui->viewports[0].overlay_mask&it->overlay))||(it->query&&ui->ctrl.query_mode);int f=sel?2:0;if(ui->ctrl.has_hover&&hit(hl.tools[j],ui->ctrl.hover_x,ui->ctrl.hover_y))f=1;const sc3k_sprite_t *sp=ui_sprite(ui,type,it->icon);if(sp)blit_sprite_scaled(fb,w,h,sp,f*36,0,36,36,hl.tools[j]);else{bevel_box(fb,w,h,hl.tools[j],sel?0xffffc8c0u:0xfffff6f4u,0xffffe4dcu,0xffb05244u);text_center_cell(fb,w,h,hl.tools[j],it->label,cell,0xff501c14u);}}}
+}
+static void draw_minimap(uint32_t *fb,int w,int h,const sc3k_city_state_t *city,const sc3k_ui_state_t *ui,hud_layout_t hl)
+{
+    if (w <= 0 || h <= 0) return;
+    int mx=hl.map.x,my=hl.map.y;const uint32_t ids[]={0x22f96e32u,0x22f96e33u,0x22f96e34u};const int dx[]={0,72,0},dy[]={0,0,70},sw[]={72,88,160},sh[]={70,70,94};
+    for(int i=0;i<3;i++){const sc3k_sprite_t *sp=ui_sprite(ui,0x02f78c6du,ids[i]);if(sp)blit_sprite_sub(fb,w,h,sp,0,0,sw[i],sh[i],mx+dx[i],my+dy[i]);else bevel_box(fb,w,h,(sc3k_ui_rect_t){mx+dx[i],my+dy[i],sw[i],sh[i]},0xfffcb2a0u,0xffffe4dcu,0xffb05244u);}
+    if(city){int n=map_size(ui->world_meta);for(int y=my+14;y<my+142;y++)for(int x=mx+13;x<mx+147;x++){if (x < 0 || y < 0 || x >= w || y >= h) continue;int tx,tz;if(!minimap_tile(hl.map,x,y,n,&tx,&tz))continue;uint8_t z=city->zone_type[tz][tx];uint32_t col=0xff38a838u;if(city->utility_mask[tz][tx]&SC3K_UTILITY_WATER_TILE)col=0xffd86820u;else if(city->road_flags[tz][tx])col=0xff585858u;else if(z==1)col=0xff38b838u;else if(z==2)col=0xffd06828u;else if(z==3)col=0xff28c8e0u;else if(city->building_id[tz][tx])col=0xffb0a898u;else {unsigned a=city->terrain_height[tz][tx];col=0xff000000u|((24u+a/3)<<16)|((96u+a/3)<<8)|(32u+a/4);}fb[(size_t)y*w+x]=col;}}
+    text_draw_sharp(fb,w,h,mx+78,my+3,"N",0xff40d8ffu);
+    int n=map_size(ui->world_meta);
+    float fcx=isfinite(ui->viewports[0].cam_x)?ui->viewports[0].cam_x:(float)n*0.5f;
+    float fcz=isfinite(ui->viewports[0].cam_z)?ui->viewports[0].cam_z:(float)n*0.5f;
+    int cx=clamp_int((int)fcx,0,n-1),cz=clamp_int((int)fcz,0,n-1);
+    int sum=cx+cz-n,rise=sum<0?56:72;
+    int vx=mx+80+(cz-cx)*67/(n?n:1),vy=my+70+sum*rise/(n?n:1);
+    int zoom=clamp_int((int)ui->viewports[0].zoom,0,4),r=clamp_int(16>>zoom,3,14);
+    for(int k=-r;k<=r;k++){int xx=vx+k,top=vy-r,bottom=vy+r;if(minimap_tile(hl.map,xx,top,n,NULL,NULL))box(fb,w,h,xx,top,1,1,0xff2828ffu);if(minimap_tile(hl.map,xx,bottom,n,NULL,NULL))box(fb,w,h,xx,bottom,1,1,0xff2828ffu);}
+    for(int k=-r;k<=r;k++){int yy=vy+k,left=vx-r,right=vx+r;if(minimap_tile(hl.map,left,yy,n,NULL,NULL))box(fb,w,h,left,yy,1,1,0xff2828ffu);if(minimap_tile(hl.map,right,yy,n,NULL,NULL))box(fb,w,h,right,yy,1,1,0xff2828ffu);}
+    static const uint32_t idsb[]={0x22f96e2du,0x22f96e2eu,0x22f96e2fu,0x22f96e30u,0x22f96e35u};static const char *const map_labels[MAP_BUTTONS]={"+","-","<",">","L"};int cell=ui_text_cell(ui,w,h);for(int i=0;i<MAP_BUTTONS;i++){const sc3k_sprite_t *sp=ui_sprite(ui,0x02f78c6du,idsb[i]);bool hovered=ui->ctrl.has_hover&&hit(hl.map_buttons[i],ui->ctrl.hover_x,ui->ctrl.hover_y);if(sp&&sp->width>=4){int fw=sp->width/4;int f=hovered?2:(i==LAYERS&&ui->viewports[0].overlay_mask?3:1);blit_sprite_scaled(fb,w,h,sp,f*fw,0,fw,sp->height,hl.map_buttons[i]);}else{bevel_box(fb,w,h,hl.map_buttons[i],hovered?0xffffe4dcu:0xfffcb2a0u,0xfffff6f4u,0xffb05244u);text_center_cell(fb,w,h,hl.map_buttons[i],map_labels[i],cell,0xff501c14u);}}
+}
+
+static void draw_rci_and_dock(uint32_t *fb,int w,int h,const sc3k_city_state_t *city,const sc3k_ui_state_t *ui,hud_layout_t hl)
+{
+    const sc3k_sprite_t *sp;
+    int cell=ui_text_cell(ui,w,h);
+    unsigned p = player_index(ui);
+    const sc3k_ui_ctrl_t *c=&ui->ctrl;
+    const sc3k_world_meta_t *m=ui->world_meta;
+    int dock_w=clamp_int(w-200,0,w),dock_x=clamp_int(dock_w-824,0,dock_w),dock_y=h-64;
+    box(fb,w,h,0,dock_y,w-160,64,0xfff8c8b8u);
+    sp=ui_sprite(ui,0x02f78c6du,0x82790742u);
+    if(sp)for(int x=0;x<dock_x;x+=16){int bw=dock_x-x<16?dock_x-x:16;blit_sprite_sub(fb,w,h,sp,0,0,bw,64,x,dock_y);}
+    sp=ui_sprite(ui,0x01024768u,0x82790741u);
+    if(sp)blit_sprite_scaled(fb,w,h,sp,0,0,824,64,(sc3k_ui_rect_t){dock_x,dock_y,dock_w-dock_x,64});
+    box(fb,w,h,hl.ticker.x,hl.ticker.y,hl.ticker.w,hl.ticker.h,0xff000000u);
+    const char *nul=memchr(c->ticker_text,'\0',sizeof(c->ticker_text)); size_t len=nul?(size_t)(nul-c->ticker_text):sizeof(c->ticker_text);
+    if(len){size_t off=(c->ticker_scroll/120u)%len;while(off<len&&((unsigned char)c->ticker_text[off]&0xC0u)==0x80u)++off;if(off==len)off=0;const char *ticker=c->ticker_text+off;text_draw_clipped_cell(fb,w,h,hl.ticker,hl.ticker.x+4,hl.ticker.y+(hl.ticker.h-7*fit_text_cell(cell,hl.ticker,ticker))/2,ticker,fit_text_cell(cell,hl.ticker,ticker),0xff50f040u);}
+    char pop[32],funds[32],date[32],buf[64];
+    int64_t population=ui->display_population_valid?ui->display_population:sc3k_display_population(&ui->city_info,city,m);
+    sc3k_format_i64_commas(population,pop,sizeof(pop));
+    sc3k_format_i64_commas(m?m->players[p].treasury_simoleons:0,funds,sizeof(funds));
+    sc3k_format_calendar_date(ui->city_info.valid?ui->city_info.year:2000u,ui->city_info.valid?ui->city_info.day_of_year:1u,m?m->current_tick:0u,date,sizeof(date));
+    const char *name=ui->city_info.valid&&ui->city_info.city_name[0]?ui->city_info.city_name:"SimCity 3000";
+    text_center_cell(fb,w,h,hl.fields[0],name,cell,0xff501c14u);
+    snprintf(buf,sizeof(buf),"Pop: %s",pop);text_center_cell(fb,w,h,hl.fields[1],buf,cell,0xff501c14u);
+    snprintf(buf,sizeof(buf),"\xC2\xA7 %s",funds);text_center_cell(fb,w,h,hl.fields[2],buf,cell,0xff501c14u);
+    text_center_cell(fb,w,h,hl.fields[3],date,cell,0xff501c14u);
+    const uint32_t ids[]={0x52fb06ebu,0x52fb06ecu,0x52fb06e4u,0x52fb06eau};
+    const int sw[]={22,26,48,40},sh[]={22,22,23,39};
+    for(int i=0;i<DOCK_BUTTONS;i++){
+        uint32_t id=ids[i]; bool hovered=c->has_hover&&hit(hl.dock_buttons[i],c->hover_x,c->hover_y);
+        if(i==PAUSE_BTN)id=ui->sim_paused?0x52fb06e0u:hovered?0x52fb06e1u:0x52fb06ebu;
+        if(i==PLAY_BTN)id=!ui->sim_paused?0x52fb06e2u:hovered?0x52fb06e3u:0x52fb06ecu;
+        if(i==SPEED_BTN)id=0x52fb06e4u+(unsigned)(ui->sim_paused?0:clamp_int((int)ui->sim_speed-1,0,3));
+        int sx=0;if(i==QUERY_BTN){int qf=c->query_mode?3:hovered?2:1;sx=qf*40;}
+        sp=ui_sprite(ui,0x02f78c6du,id);if(sp)blit_sprite_scaled(fb,w,h,sp,sx,0,sw[i],sh[i],hl.dock_buttons[i]);else{char label[8];const char *s=i==PAUSE_BTN?"||":i==PLAY_BTN?">":i==QUERY_BTN?"?":NULL;if(i==SPEED_BTN){snprintf(label,sizeof(label),"%dx",clamp_int((int)ui->sim_speed,1,3));s=label;}bevel_box(fb,w,h,hl.dock_buttons[i],hovered?0xffffe4dcu:0xfffcb2a0u,0xfffff6f4u,0xffb05244u);text_center_cell(fb,w,h,hl.dock_buttons[i],s?s:"",cell,0xff501c14u);}
+    }
+    sp=ui_sprite(ui,0x02f78c6du,0x42fb77f6u);
+    if(sp)blit_sprite_scaled(fb,w,h,sp,0,0,41,88,hl.rci);else bevel_box(fb,w,h,hl.rci,0xfffcb2a0u,0xffffe4dcu,0xffb05244u);
+    int demand[3]={m?m->players[p].demand_res:0,m?m->players[p].demand_com:0,m?m->players[p].demand_ind:0};
+    const uint32_t colors[3]={0xff30c030u,0xffe06020u,0xff20d0e8u};
+    for(int i=0;i<3;i++){int x=hl.rci.x+6+i*11,mid=hl.rci.y+58;bevel_box(fb,w,h,(sc3k_ui_rect_t){x,mid-12,6,24},0xfffff6f4u,0xffb05244u,0xffffdcd4u);int mag=clamp_int(demand[i],-128,127);if(mag<0)mag=-mag;int bh=mag*12/127;if(bh)box(fb,w,h,x+1,demand[i]>=0?mid-bh:mid+1,4,bh,colors[i]);}
+    sp=ui_sprite(ui,0x02f78c6du,0x52fb06f0u);
+    bool news_hover=c->has_hover&&hit(hl.news,c->hover_x,c->hover_y);if(sp)blit_sprite_scaled(fb,w,h,sp,(news_hover?2:1)*33,0,33,30,hl.news);else{bevel_box(fb,w,h,hl.news,news_hover?0xffffe4dcu:0xfffcb2a0u,0xfffff6f4u,0xffb05244u);text_center_cell(fb,w,h,hl.news,"News",cell,0xff501c14u);}
+}
+
+static void render_query_popup(uint32_t *fb,int w,int h,const sc3k_city_state_t *city,const sc3k_ui_state_t *ui)
+{
+    int ms=ui_text_cell(ui,w,h);sc3k_ui_rect_t modal=query_modal_rect(ui,w,h);int title_h=26*ms,row_step=18*ms;
+    bevel_box(fb,w,h,modal,0xfffcb2a0u,0xffffe4dcu,0xffb05244u);
+    box(fb,w,h,modal.x,modal.y,modal.w,title_h,0xfff07e64u);
+    text_center_cell(fb,w,h,(sc3k_ui_rect_t){modal.x,modal.y,modal.w,title_h},"Tile Query",ms,0xfffff6f4u);
+    int x=ui->ctrl.query_tile_x,y=ui->ctrl.query_tile_y; char line[96];
+    unsigned height=0,water=0,power=0,pipe=0,zone=0,land=0,pollution=0,traffic=0;uint16_t building=0;
+    if(city&&x<SC3K_MAX_SIZE&&y<SC3K_MAX_SIZE){height=city->terrain_height[y][x];water=!!(city->utility_mask[y][x]&1u);power=!!(city->utility_mask[y][x]&2u);pipe=!!(city->utility_mask[y][x]&4u);zone=city->zone_type[y][x];building=city->building_id[y][x];land=city->land_value[y][x];pollution=city->pollution[y][x];traffic=city->traffic[y][x];}
+    const char *rows[7];
+    snprintf(line,sizeof(line),"Tile (%d, %d)  Height %u",x,y,height);rows[0]=line;
+    char data[6][64];snprintf(data[0],64,"Water %s  Power %s  Pipe %s",water?"Yes":"No",power?"Yes":"No",pipe?"Yes":"No");snprintf(data[1],64,"Zone %u  Building 0x%04x",zone,building);snprintf(data[2],64,"Land value %u",land);snprintf(data[3],64,"Pollution %u",pollution);snprintf(data[4],64,"Traffic %u",traffic);
+    for(int i=0;i<5;i++)rows[i+1]=data[i];
+    for(int i=0;i<6;i++)text_draw_clipped_cell(fb,w,h,modal,modal.x+14*ms,modal.y+title_h+12*ms+i*row_step,rows[i],fit_text_cell(ms,modal,rows[i]),0xff501c14u);
+    sc3k_ui_rect_t confirm=modal_confirm(modal);bevel_box(fb,w,h,confirm,0xfffcb2a0u,0xffffe4dcu,0xfff07e64u);
+    const sc3k_sprite_t *sp=ui_sprite(ui,0x82b9b75bu,0xc2b99d52u);if(sp)blit_sprite_scaled(fb,w,h,sp,0,0,22,22,confirm);else text_center_cell(fb,w,h,confirm,"OK",ms,0xff501c14u);
 }
 
 static bool chunk_owned_by(const sc3k_city_state_t *city, int x, int y, uint8_t owner)
@@ -777,20 +1205,22 @@ void sc3k_ui_attach_render(uint32_t *fb, int w, int h,
     const sc3k_player_attach_req_t *req = &c->attach_draft;
     const unsigned values[] = {req->target_neighbor_slot, req->attach_direction,
                                req->anchor_chunk_x, req->anchor_chunk_y, req->initial_span_chunks};
-    const uint32_t ink = 0xfff0eee0u;
+    const uint32_t ink = 0xff501c14u;
+    int cell = ui_text_cell(ui, w, h);
     attach_layout_t layout = attach_layout(w, h);
     sc3k_ui_rect_t modal = layout.modal;
-    box(fb, w, h, modal.x, modal.y, modal.w, modal.h, 0xff30251du);
-    draw_centered_text(fb, w, h, layout.title, "NEIGHBOR ATTACH", ink);
+    bevel_box(fb,w,h,modal,0xfffcb2a0u,0xffffe4dcu,0xffb05244u);
+    box(fb,w,h,layout.title.x,layout.title.y,layout.title.w,layout.title.h,0xfff07e64u);
+    draw_centered_text(fb, w, h, layout.title, "NEIGHBOR ATTACH", cell, 0xfffff6f4u);
     if (city) draw_attach_preview(fb, w, h, layout.grid, city, ui);
 
     for (int i = 0; i < ATTACH_ROW_COUNT; ++i) {
         sc3k_ui_rect_t row = layout.dec[i];
         row.w += layout.inc[i].w;
-        uint32_t bg = i == c->attach_focus ? 0xff806344u : 0xff39342du;
+        uint32_t bg = i == c->attach_focus ? 0xffffdcd4u : 0xfffff6f4u;
         box(fb, w, h, row.x, row.y, row.w, row.h > 1 ? row.h - 1 : row.h, bg);
         if (i == ATTACH_ACTION_ROW) {
-            draw_centered_text(fb, w, h, row, "ATTACH", ink);
+            draw_centered_text(fb, w, h, row, "ATTACH", cell, ink);
             continue;
         }
         char value[24];
@@ -798,18 +1228,18 @@ void sc3k_ui_attach_render(uint32_t *fb, int w, int h,
             (void)snprintf(value, sizeof(value), "%s [+]", directions[req->attach_direction]);
         else
             (void)snprintf(value, sizeof(value), "%u [+]", values[i]);
-        draw_centered_text(fb, w, h, layout.dec[i], labels[i], ink);
-        draw_centered_text(fb, w, h, layout.inc[i], value, ink);
+        draw_centered_text(fb, w, h, layout.dec[i], labels[i], cell, ink);
+        draw_centered_text(fb, w, h, layout.inc[i], value, cell, ink);
     }
 
     sc3k_ui_rect_t confirm = layout.confirm, cancel = layout.cancel;
-    box(fb, w, h, confirm.x, confirm.y, confirm.w, confirm.h, 0xff76553du);
-    box(fb, w, h, cancel.x, cancel.y, cancel.w, cancel.h, 0xff51463au);
-    draw_centered_text(fb, w, h, confirm, "[ATTACH]", ink);
-    draw_centered_text(fb, w, h, cancel, "[CANCEL]", ink);
+    bevel_box(fb,w,h,confirm,0xfffcb2a0u,0xffffe4dcu,0xfff07e64u);
+    bevel_box(fb,w,h,cancel,0xfffcb2a0u,0xffffe4dcu,0xfff07e64u);
+    draw_centered_text(fb, w, h, confirm, "[ATTACH]", cell, ink);
+    draw_centered_text(fb, w, h, cancel, "[CANCEL]", cell, ink);
 }
 
-static const char *const panel_names[6] = {"TAXES", "CIVIC", "DISTRICTS", "TRANSIT", "TRADE", "TOOLS"};
+static const char *const panel_names[6] = {"Budget", "Civic", "Districts", "Transit", "Trade", "Tools"};
 static const char *const labels[6][14] = {
  {"RES LOW","RES MED","RES HIGH","SVC LOW","SVC HIGH","OFF MED","OFF HIGH","AGRI","DIRTY","MFG","HIGH TECH","RULESET","AUTO WATER","AUTO BULLDOZE"},
  {"TILE X","AUTO SCALE","FUNDING","APPLY"},
@@ -837,75 +1267,50 @@ static int item_value(const sc3k_ui_state_t *ui, const sc3k_world_meta_t *m, int
 void sc3k_ui_render(uint32_t *fb, int w, int h, const sc3k_city_state_t *city, const sc3k_ui_state_t *ui)
 {
     if (!fb || !ui || w <= 0 || h <= 0 || (size_t)w > SIZE_MAX / sizeof(*fb) / (size_t)h) return;
-    float scale = sc3k_ui_effective_font_pt(ui, w, h) / 12.0f;
-    const sc3k_ui_ctrl_t *c = &ui->ctrl;
-    const sc3k_world_meta_t *m = ui->world_meta;
-    const char *badge = c->glyph_set == SC3K_GLYPH_TOUCH ? "TOUCH" : c->glyph_set == SC3K_GLYPH_STEAM_DECK ? "DECK" : c->glyph_set == SC3K_GLYPH_GAMEPAD_XBOX ? "PAD" : "KB";
-    sc3k_ui_rect_t tabs[6], dec[14], inc[14], menu, confirm;
-    (void)sc3k_ui_layout_rects(ui, w, h, tabs, dec, inc, 14, &menu, &confirm);
-    box(fb,w,h,0,0,w,48,0xff30251du);
-    box(fb,w,h,menu.x,menu.y,menu.w,menu.h,0xff76553du);
-    text_draw(fb,w,h,menu.x+3,menu.y+3,"MENU",scale,0xfff0eee0u);
-    char buf[256];
-    unsigned player = player_index(ui);
-    int64_t treasury = m ? m->players[player].treasury_simoleons : INT64_C(0);
-    int64_t pop = ui->display_population_valid ? ui->display_population
-        : sc3k_display_population(&ui->city_info, city, m);
-    char pop_buf[32], funds_buf[32], date_buf[32];
-    sc3k_format_i64_commas(pop, pop_buf, sizeof(pop_buf));
-    sc3k_format_i64_commas(treasury, funds_buf, sizeof(funds_buf));
-    sc3k_format_calendar_date(ui->city_info.valid ? ui->city_info.year : 2000u,
-                              ui->city_info.valid ? ui->city_info.day_of_year : 1u,
-                              m ? m->current_tick : 0u, date_buf, sizeof(date_buf));
-    if (ui->city_info.valid) {
-        (void)snprintf(buf, sizeof(buf), "%s   POP %s   \xC2\xA7%s   %s   %s %d%%",
-                       ui->city_info.city_name[0] ? ui->city_info.city_name : "CITY",
-                       pop_buf, funds_buf, date_buf, badge, (int)(scale * 100.0f));
-    } else {
-        (void)snprintf(buf, sizeof(buf), "POP %s   \xC2\xA7%s   %s   %s %d%%",
-                       pop_buf, funds_buf, date_buf, badge, (int)(scale * 100.0f));
-    }
-    text_draw(fb,w,h,menu.x + menu.w + 8, 17, buf, 1.0f, 0xfff0eee0u);
-    if (m && w >= 640) {
-        int rx = w - 72, ry = 4, rw = 60, rh = 40;
-        const int8_t demands[] = {
-            m->players[player].demand_res, m->players[player].demand_com, m->players[player].demand_ind
-        };
-        const uint32_t colors[] = {0xff55cc44u, 0xffff9944u, 0xff33bbddu};
-        const char *const letters_rci[] = {"R", "C", "I"};
-        box(fb, w, h, rx, ry, rw, rh, 0xff1d1814u);
-        box(fb, w, h, rx + 2, ry + 15, rw - 4, 1, 0xff6a5e52u);
-        for (int idx = 0; idx < 3; ++idx) {
-            int bx = rx + 6 + idx * 18;
-            int mag = demands[idx] < 0 ? -(int)demands[idx] : (int)demands[idx];
-            int bh = mag == 0 ? 0 : clamp_int(mag * 12 / 127, 1, 12);
-            if (bh > 0) {
-                int by = demands[idx] >= 0 ? ry + 15 - bh : ry + 16;
-                box(fb, w, h, bx, by, 12, bh, colors[idx]);
+    const sc3k_ui_ctrl_t *c=&ui->ctrl; const sc3k_world_meta_t *m=ui->world_meta;
+    int ms=ui_text_cell(ui,w,h);
+    sc3k_ui_rect_t tabs[6],dec[14],inc[14],menu,confirm;
+    (void)sc3k_ui_layout_rects(ui,w,h,tabs,dec,inc,14,&menu,&confirm);
+    hud_layout_t hl=hud_layout(w,h,c->active_drawer);
+    draw_rci_and_dock(fb,w,h,city,ui,hl);
+    draw_sidebar(fb,w,h,ui,hl);
+    draw_minimap(fb,w,h,city,ui,hl);
+    if(c->menu_open&&count_items(c->active_panel)){
+        sc3k_ui_rect_t modal=main_modal_rect(ui,w,h);int title_h=26*ms;
+        bevel_box(fb,w,h,modal,0xfffcb2a0u,0xffffe4dcu,0xffb05244u);
+        box(fb,w,h,modal.x,modal.y,modal.w,title_h,0xfff07e64u);
+        text_center_cell(fb,w,h,(sc3k_ui_rect_t){modal.x,modal.y,modal.w,title_h},panel_names[c->active_panel-1],ms,0xfffff6f4u);
+        for(int i=0;i<6;i++){bevel_box(fb,w,h,tabs[i],i+1==(int)c->active_panel?0xffffe4dcu:0xfffcb2a0u,0xfffff6f4u,0xfff07e64u);text_center_cell(fb,w,h,tabs[i],panel_names[i],ms,0xff501c14u);}
+        char buf[128]; int count=count_items(c->active_panel);
+        for(int i=0;i<count;i++){
+            sc3k_ui_rect_t row = {dec[i].x, dec[i].y, dec[i].w + inc[i].w, dec[i].h > 1 ? dec[i].h - 1 : dec[i].h};
+            box(fb,w,h,row.x,row.y,row.w,row.h,i == c->focus_index ? 0xffffc8c0u : (i & 1 ? 0xffffdcd4u : 0xfffff6f4u));
+            if (i == c->focus_index) {
+                box(fb,w,h,row.x,row.y,row.w,1,0xffb05244u);
+                box(fb,w,h,row.x,row.y+row.h-1,row.w,1,0xffb05244u);
+                box(fb,w,h,row.x,row.y,1,row.h,0xffb05244u);
+                box(fb,w,h,row.x+row.w-1,row.y,1,row.h,0xffb05244u);
             }
-            text_draw(fb, w, h, bx + 3, ry + 30, letters_rci[idx], 0.5f, colors[idx]);
+            snprintf(buf,sizeof(buf),"[-] %s",labels[c->active_panel-1][i]);text_draw_clipped_cell(fb,w,h,dec[i],dec[i].x+3,dec[i].y+2,buf,fit_text_cell(ms,dec[i],buf),0xff501c14u);
+            snprintf(buf,sizeof(buf),panel_mp_locked(ui)?"%d (MP LOCK)":"%d [+]",item_value(ui,m,i));
+            bevel_box(fb,w,h,inc[i],0xfffff6f4u,0xfff07e64u,0xffffdcd4u);
+            if((c->active_panel==SC3K_PANEL_TAXES&&i<11)||(c->active_panel==SC3K_PANEL_CIVIC&&i==2)){
+                int max=c->active_panel==SC3K_PANEL_TAXES?20:150,val=clamp_int(item_value(ui,m,i),0,max),trackw=inc[i].w-8;
+                int ty=inc[i].y+inc[i].h-7,tx=inc[i].x+4+trackw*val/max;
+                box(fb,w,h,inc[i].x+4,ty,trackw,2,0xffb05244u);box(fb,w,h,inc[i].x+4,ty,trackw*val/max,2,0xff6b78c8u);
+                bevel_box(fb,w,h,(sc3k_ui_rect_t){tx-3,ty-4,6,10},0xfffcb2a0u,0xffffe4dcu,0xffb05244u);
+            }
+            text_draw_clipped_cell(fb,w,h,inc[i],inc[i].x+3,inc[i].y+2,buf,fit_text_cell(ms,inc[i],buf),0xff501c14u);
         }
-    }
-    if (c->menu_open && count_items(c->active_panel)) {
-        for (int i=0;i<6;++i) { box(fb,w,h,tabs[i].x,tabs[i].y,tabs[i].w,tabs[i].h,i+1 == (int)c->active_panel ? 0xff916c42u : 0xff51463au); text_draw(fb,w,h,tabs[i].x+2,tabs[i].y+tabs[i].h/2,panel_names[i],1.0f,0xfff0eee0u); }
-        int count = count_items(c->active_panel);
-        for (int i=0;i<count;++i) {
-            box(fb,w,h,dec[i].x,dec[i].y,dec[i].w+inc[i].w,dec[i].h > 1 ? dec[i].h-1 : dec[i].h,i == c->focus_index ? 0xff806344u : 0xff39342du);
-            (void)snprintf(buf,sizeof(buf),"[-] %s",labels[c->active_panel-1][i]);
-            text_draw(fb,w,h,dec[i].x+3,dec[i].y+2,buf,1.0f,0xfff0eee0u);
-            (void)snprintf(buf,sizeof(buf),panel_mp_locked(ui) ? "%d (MP LOCK)" : "%d [+]",item_value(ui,m,i));
-            text_draw(fb,w,h,inc[i].x+3,inc[i].y+2,buf,1.0f,0xfff0eee0u);
-        }
-        if (c->active_panel == SC3K_PANEL_TRADE && city) {
-            uint8_t links = sc3k_border_check_links(city, (uint8_t)player_index(ui), c->trade_draft.buyer_player);
-            sc3k_ui_rect_t footer = {dec[0].x, confirm.y, dec[0].w, confirm.h};
-            box(fb, w, h, footer.x, footer.y, footer.w, footer.h, 0xff39342du);
-            (void)snprintf(buf, sizeof(buf), "LINKS P%u W%u R%u L%u",
-                           links & 1u, (links >> 1) & 1u, (links >> 2) & 1u, (links >> 3) & 1u);
-            draw_centered_text(fb, w, h, footer, buf, 0xfff0eee0u);
-        }
-        box(fb,w,h,confirm.x,confirm.y,confirm.w,confirm.h,0xff76553du);
-        text_draw(fb,w,h,confirm.x+3,confirm.y+2,"CLOSE",1.0f,0xfff0eee0u);
+        if(c->active_panel==SC3K_PANEL_TAXES){
+            int64_t funds=m?m->players[player_index(ui)].treasury_simoleons:0;
+            int64_t ytd=m&&m->ruleset==SC3K_RULESET_CLASSIC_3000?sc3k_sim_get_classic_ytd_c(m):ui->city_info.initial_ytd_cashflow;
+            char f[32],y[32];sc3k_format_i64_commas(funds,f,sizeof(f));sc3k_format_i64_commas(ytd,y,sizeof(y));
+            sc3k_ui_rect_t r={dec[0].x,confirm.y,dec[0].w+inc[0].w,confirm.h};bevel_box(fb,w,h,r,0xfffff6f4u,0xfff07e64u,0xffffdcd4u);
+            snprintf(buf,sizeof(buf),"Funds \xC2\xA7%s  YTD %s\xC2\xA7%s",f,ytd<0?"":"+",y);text_center_cell(fb,w,h,r,buf,ms,0xff501c14u);
+        }else if(c->active_panel==SC3K_PANEL_TRADE&&city){uint8_t links=sc3k_border_check_links(city,(uint8_t)player_index(ui),c->trade_draft.buyer_player);sc3k_ui_rect_t r={dec[0].x,confirm.y,dec[0].w,confirm.h};bevel_box(fb,w,h,r,0xfffcb2a0u,0xffffe4dcu,0xfff07e64u);snprintf(buf,sizeof(buf),"LINKS P%u W%u R%u L%u",links&1u,(links>>1)&1u,(links>>2)&1u,(links>>3)&1u);text_center_cell(fb,w,h,r,buf,ms,0xff501c14u);}
+        bevel_box(fb,w,h,confirm,0xfffcb2a0u,0xffffe4dcu,0xfff07e64u);
+        const sc3k_sprite_t *sp=ui_sprite(ui,0x82b9b75bu,0xc2b99d52u);if(sp)blit_sprite_scaled(fb,w,h,sp,0,0,22,22,confirm);else text_center_cell(fb,w,h,confirm,"OK",ms,0xff501c14u);
     }
     if (c->radial_open) {
         int cx=w/2, cy=h/2, radius=clamp_int(w < h ? w/8 : h/8,0,100);
@@ -915,15 +1320,6 @@ void sc3k_ui_render(uint32_t *fb, int w, int h, const sc3k_city_state_t *city, c
         }
         text_draw(fb,w,h,cx-radius/2,cy,"TOOLS",1.0f,0xfff0eee0u);
     }
-    int ticker_y = h > 32 ? h-32 : 0;
-    box(fb,w,h,0,ticker_y,w,32,0xff30251du);
-    const char *nul = memchr(c->ticker_text, '\0', sizeof(c->ticker_text));
-    size_t len = nul ? (size_t)(nul - c->ticker_text) : sizeof(c->ticker_text);
-    if (len) {
-        size_t offset = (c->ticker_scroll / 120u) % len;
-        while (offset < len && ((unsigned char)c->ticker_text[offset] & 0xC0u) == 0x80u) ++offset;
-        if (offset == len) offset = 0;
-        text_draw(fb, w, h, 4, ticker_y + 9, c->ticker_text + offset, 1.0f, 0xfff0eee0u);
-    }
+    if(c->query_popup_open)render_query_popup(fb,w,h,city,ui);
     if (c->attach_open) sc3k_ui_attach_render(fb, w, h, city, ui);
 }
