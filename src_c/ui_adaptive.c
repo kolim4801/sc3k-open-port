@@ -1083,7 +1083,7 @@ static void render_query_popup(uint32_t *fb,int w,int h,const sc3k_city_state_t 
     text_center_cell(fb,w,h,(sc3k_ui_rect_t){modal.x,modal.y,modal.w,title_h},"Tile Query",ms,0xfffff6f4u);
     int x=ui->ctrl.query_tile_x,y=ui->ctrl.query_tile_y; char line[96];
     unsigned height=0,water=0,power=0,pipe=0,zone=0,land=0,pollution=0,traffic=0;uint16_t building=0;
-    if(city&&x<SC3K_MAX_SIZE&&y<SC3K_MAX_SIZE){height=city->terrain_height[y][x];water=!!(city->utility_mask[y][x]&1u);power=!!(city->utility_mask[y][x]&2u);pipe=!!(city->utility_mask[y][x]&4u);zone=city->zone_type[y][x];building=city->building_id[y][x];land=city->land_value[y][x];pollution=city->pollution[y][x];traffic=city->traffic[y][x];}
+    if(city&&x<SC3K_MAX_SIZE&&y<SC3K_MAX_SIZE){height=city->terrain_height[y][x];power=!!(city->utility_mask[y][x]&1u);water=!!(city->utility_mask[y][x]&2u);pipe=!!(city->utility_mask[y][x]&4u);zone=city->zone_type[y][x];building=city->building_id[y][x];land=city->land_value[y][x];pollution=city->pollution[y][x];traffic=city->traffic[y][x];}
     const char *rows[7];
     snprintf(line,sizeof(line),"Tile (%d, %d)  Height %u",x,y,height);rows[0]=line;
     char data[6][64];snprintf(data[0],64,"Water %s  Power %s  Pipe %s",water?"Yes":"No",power?"Yes":"No",pipe?"Yes":"No");snprintf(data[1],64,"Zone %u  Building 0x%04x",zone,building);snprintf(data[2],64,"Land value %u",land);snprintf(data[3],64,"Pollution %u",pollution);snprintf(data[4],64,"Traffic %u",traffic);

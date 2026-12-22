@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.2.1
+
+- Authentic SimCity 3000 unbuilt zone ground tinting and isometric gridlines for Residential, Commercial, and Industrial zones (`zone_type` 1/2/3 in `src_c/render_iso.c`).
+- Auto-connecting street display tiles (straight, corner, T-junction, and 4-way crosswalk retail tiles with valid `rgba` guard).
+- Pure-renderer fallback retail sprites and accurate footprints for player-placed utilities (`0x00CF` Coal Power Plant, `0x00EB` Water Tower), civic stations (`0x00D1`–`0x00D4`), and newly sprouted 1×1 R/C/I buildings (`0x0010`–`0x0013`) with zero simulation or determinism hash impact.
+- Fixed swapped Power/Water utility bit readout in the Tile Query popup (`src_c/ui_adaptive.c`).
+
 ## v0.2.0
 
 - Authentic SimCity 3000 Unlimited runtime UI: a `fmt=2` bitmap decoder for `pf=7` RGB565 (`0xf81f` transparency) and `pf=3` grayscale, raw or RefPack-compressed, loads original UI sprites directly from the user's legal `Apps/Res/UI/Shared/*.ixf` archives. This is 100% clean-room; zero game assets are committed.

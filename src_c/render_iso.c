@@ -209,6 +209,9 @@ static void fill_triangle_fast(const scene_t *s, point_t a, point_t b, point_t c
         short_x += y < y1 ? upper_step : lower_step;
     }
 }
+static uint32_t mix_rgb(uint32_t a, uint32_t b, unsigned t);
+static void draw_diamond(const scene_t *s, const point_t p[4], uint32_t color);
+
 static void terrain(const scene_t *s, int rx, int rz)
 {
     int x, z; unrotate(rx, rz, s->rot, s->n, &x, &z);
@@ -235,10 +238,20 @@ static void terrain(const scene_t *s, int rx, int rz)
         unsigned shade = 147u - (unsigned)clampi(depth * 2, 0, 52);
         color = 0xff000000u | ((shade + 65u) << 16) | (shade << 8) | 35u;
     }
+    uint32_t zone_edge = 0;
+    if (!water && s->city->building_id[z][x] == 0 && s->city->road_flags[z][x] == 0) {
+        uint8_t zt = s->city->zone_type[z][x];
+        uint32_t tint = 0, edge = 0;
+        if (zt == 1) { tint = 0xff44c42eu; edge = 0xd0247818u; }
+        else if (zt == 2) { tint = 0xffe6742au; edge = 0xd0a04416u; }
+        else if (zt == 3) { tint = 0xff24c0e8u; edge = 0xd0147c9cu; }
+        if (edge) { color = mix_rgb(color, tint, 140u); zone_edge = edge; }
+    }
     if (s->city->cadastral_status[z / 64][x / 64] == SC3K_CHUNK_DORMANT)
         color = 0xff000000u | (((color & 0x00fefefeu) >> 1) + ((color & 0x00fcfcfcu) >> 2));
     fill_triangle_fast(s, p[0], p[1], p[2], color);
     fill_triangle_fast(s, p[0], p[2], p[3], color);
+    if (zone_edge && s->zoom >= 1) draw_diamond(s, p, zone_edge);
 }
 static bool add_slice(const scene_t *s, slice_t slice)
 {
@@ -258,6 +271,59 @@ static int slice_cmp(const void *a, const void *b)
     const slice_t *x = a, *y = b;
     if (x->depth != y->depth) return x->depth < y->depth ? -1 : 1;
     return (x->order > y->order) - (x->order < y->order);
+}
+static void resolve_road_display(const sc3k_city_state_t *city, int wx, int wz, int n,
+                                 uint16_t *out_occ, unsigned *out_rot)
+{
+    unsigned m = 0;
+    if (wz > 0 && city->road_flags[wz - 1][wx]) m |= 1u;
+    if (wx + 1 < n && city->road_flags[wz][wx + 1]) m |= 2u;
+    if (wz + 1 < n && city->road_flags[wz + 1][wx]) m |= 4u;
+    if (wx > 0 && city->road_flags[wz][wx - 1]) m |= 8u;
+    switch (m) {
+    case 0: case 2: case 8: case 10: *out_occ = 0x001Du; *out_rot = 0; break;
+    case 1: case 4: case 5: *out_occ = 0x001Du; *out_rot = 1; break;
+    case 3: *out_occ = 0x2BC3u; *out_rot = 2; break;
+    case 6: *out_occ = 0x2BC3u; *out_rot = 3; break;
+    case 12: *out_occ = 0x2BC3u; *out_rot = 0; break;
+    case 9: *out_occ = 0x2BC3u; *out_rot = 1; break;
+    case 7: *out_occ = 0x0027u; *out_rot = 2; break;
+    case 11: *out_occ = 0x0027u; *out_rot = 1; break;
+    case 13: *out_occ = 0x0027u; *out_rot = 0; break;
+    case 14: *out_occ = 0x0027u; *out_rot = 3; break;
+    default: *out_occ = 0x002Bu; *out_rot = 0; break;
+    }
+}
+static uint16_t resolve_fallback_occupant(const sc3k_city_state_t *city, int wx, int wz,
+                                          uint16_t occ, unsigned *out_rot)
+{
+    switch (occ) {
+    case 0x3001: return 0x00CFu;
+    case 0x3002: return 0x00EBu;
+    case 0x3003: return 0x00D2u;
+    case 0x3004: return 0x00D3u;
+    case 0x3005: return 0x00D1u;
+    case 0x3006: return 0x00D4u;
+    default: break;
+    }
+    if (occ >= 0x0010u && occ <= 0x0013u) {
+        uint32_t h = ((uint32_t)wx * 73856093u) ^ ((uint32_t)wz * 19349663u) ^
+                     ((uint32_t)occ * 83492791u);
+        *out_rot = (h >> 8) & 3u;
+        uint8_t zt = city->zone_type[wz][wx];
+        static const uint16_t r1[] = {0x0070u,0x0071u,0x0072u,0x0073u,0x0074u,0x0075u,0x0079u,0x0BC4u,0x0BC5u,0x0BD1u};
+        static const uint16_t r2[] = {0x0076u,0x0077u,0x007Bu,0x0BC6u,0x0073u,0x0074u};
+        static const uint16_t c[] = {0x007Cu,0x007Du,0x007Eu,0x007Fu,0x0082u,0x0083u,0x0FA3u,0x0FAEu};
+        static const uint16_t i[] = {0x0084u,0x0085u,0x0086u,0x0087u,0x1389u,0x138Au,0x1398u,0x139Au};
+        if (zt == 1) {
+            if (occ == 0x0010u) return r1[h % (sizeof(r1) / sizeof(r1[0]))];
+            return r2[h % (sizeof(r2) / sizeof(r2[0]))];
+        }
+        if (zt == 2) return c[h % (sizeof(c) / sizeof(c[0]))];
+        if (zt == 3) return i[h % (sizeof(i) / sizeof(i[0]))];
+        return 0x0073u;
+    }
+    return 0;
 }
 static void draw_slice(const scene_t *s, const slice_t *v)
 {
@@ -284,13 +350,34 @@ static bool render_region(scene_t *s, int x0, int z0, int x1, int z1)
         int wx, wz; unrotate(rx, rz, s->rot, s->n, &wx, &wz);
         uint16_t occ = s->city->building_id[wz][wx];
         if (!occ) continue;
-        uint8_t tx, tz; sc3k_assets_get_occupant_footprint(ctx->assets, occ, &tx, &tz);
+        unsigned tile_rot = (s->city->utility_mask[wz][wx] >> SC3K_UTILITY_ROT_SHIFT) & 3u;
+        uint16_t draw_occ = occ; unsigned draw_rot = tile_rot;
+        const sc3k_sprite_t *sp = NULL;
+        if (occ == 0x001Du && (s->city->road_flags[wz][wx] & SC3K_ROAD_STREET) != 0) {
+            uint16_t cand_occ; unsigned cand_rot;
+            resolve_road_display(s->city, wx, wz, s->n, &cand_occ, &cand_rot);
+            const sc3k_sprite_t *cand_sp = sc3k_assets_get_occupant_sprite(ctx->assets, cand_occ,
+                (uint8_t)s->zoom, (uint8_t)((cand_rot + (unsigned)s->rot) & 3u));
+            if (cand_sp && cand_sp->rgba) {
+                draw_occ = cand_occ; draw_rot = cand_rot;
+                sp = cand_sp;
+            }
+        }
+        if (!sp) sp = sc3k_assets_get_occupant_sprite(ctx->assets, draw_occ,
+            (uint8_t)s->zoom, (uint8_t)((draw_rot + (unsigned)s->rot) & 3u));
+        if (!sp || !sp->rgba) {
+            unsigned fb_rot = 0;
+            uint16_t fb_occ = resolve_fallback_occupant(s->city, wx, wz, occ, &fb_rot);
+            if (fb_occ) {
+                const sc3k_sprite_t *fb_sp = sc3k_assets_get_occupant_sprite(ctx->assets, fb_occ,
+                    (uint8_t)s->zoom, (uint8_t)((fb_rot + (unsigned)s->rot) & 3u));
+                if (fb_sp && fb_sp->rgba) { draw_occ = fb_occ; draw_rot = fb_rot; sp = fb_sp; }
+            }
+        }
+        if (!sp || !sp->rgba) continue;
+        uint8_t tx, tz; sc3k_assets_get_occupant_footprint(ctx->assets, draw_occ, &tx, &tz);
         if (!tx) tx = 1;
         if (!tz) tz = 1;
-        unsigned tile_rot = (s->city->utility_mask[wz][wx] >> SC3K_UTILITY_ROT_SHIFT) & 3u;
-        uint8_t sprite_rot = (uint8_t)((tile_rot + (unsigned)s->rot) & 3u);
-        const sc3k_sprite_t *sp = sc3k_assets_get_occupant_sprite(ctx->assets, occ, (uint8_t)s->zoom, sprite_rot);
-        if (!sp || !sp->rgba) continue;
         int ex, ez;
         rotate_int(clampi(wx + tx - 1, 0, s->n - 1), clampi(wz + tz - 1, 0, s->n - 1),
                    s->rot, s->n, &ex, &ez);
