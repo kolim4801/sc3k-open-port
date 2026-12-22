@@ -1,0 +1,215 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+set -eu
+
+usage() {
+    cat <<'HELP'
+Usage: install --engine-only | --data-dir DIR [options]
+  --engine-only   Install the engine, documentation and launchers
+  --data-dir DIR  Use an existing game data directory as the client default
+  --no-launcher   Skip the desktop entry
+  --force         Replace existing wrappers and desktop entry
+  --yes           Accepted for noninteractive installs
+  -h, --help      Show this help
+HELP
+}
+
+die() { printf 'sc3k-open-port install: %s\n' "$*" >&2; exit 1; }
+
+make_directory() {
+    [ ! -L "$1" ] || die "symlink directory: $1"
+    mkdir -p -- "$1"
+}
+
+check_target() {
+    [ ! -L "$1" ] || die "symlink target: $1"
+    if [ -e "$1" ]; then
+        [ -f "$1" ] || die "target is not a regular file: $1"
+        [ "$2" = 1 ] || die "target already exists (use --force): $1"
+    fi
+}
+
+cleanup() {
+    [ -z "$pending" ] || rm -f -- "$pending"
+    [ "$install_lock_held" = 0 ] || rmdir -- "$lock"
+    [ "$home_lock_held" = 0 ] || rmdir -- "$home_lock"
+}
+
+publish() {
+    target=$1 permissions=$2 replace=$3
+    shift 3
+    pending=$(mktemp -- "$target.XXXXXX")
+    "$@" > "$pending"
+    chmod "$permissions" "$pending"
+    if [ "$replace" = 0 ]; then
+        check_target "$target" 0
+        ln -- "$pending" "$target" || die "target already exists (use --force): $target"
+        rm -f -- "$pending"
+        pending=
+    else
+        check_target "$target" 1
+        mv -fT -- "$pending" "$target"
+        pending=
+    fi
+}
+
+shell_value() {
+    printf "%s='" "$1"
+    value=$2
+    while :; do
+        case $value in
+            *"'"*)
+                printf '%s%s' "${value%%"'"*}" "'\\''"
+                value=${value#*"'"}
+                ;;
+            *) printf "%s'\n" "$value"; return ;;
+        esac
+    done
+}
+
+write_client() {
+    printf '#!/bin/sh\nset -eu\n'
+    shell_value SC3K_BIN "$client"
+    shell_value DATA_DIR "$data_dir"
+    cat <<'WRAPPER'
+if [ -n "$DATA_DIR" ]; then
+    for arg do
+        case $arg in
+            --data-dir|--data-dir=*) exec "$SC3K_BIN" "$@" ;;
+        esac
+    done
+    exec "$SC3K_BIN" --data-dir "$DATA_DIR" "$@"
+fi
+exec "$SC3K_BIN" "$@"
+WRAPPER
+}
+
+write_dedicated() {
+    printf '#!/bin/sh\nset -eu\n'
+    shell_value SC3K_DEDICATED "$dedicated"
+    printf '%s\n' 'exec "$SC3K_DEDICATED" "$@"'
+}
+
+write_desktop() {
+    cat <<'DESKTOP'
+[Desktop Entry]
+Type=Application
+Name=SC3K Open Port
+Terminal=false
+Categories=Game;
+DESKTOP
+    printf '%s\n' "$client_wrapper" | awk '{
+        bs = sprintf("%c", 92)
+        printf "Exec=\""
+        for (i = 1; i <= length($0); i++) {
+            c = substr($0, i, 1)
+            if (c == bs) printf "%s%s%s", bs, bs, bs
+            else if (c == "\"" || c == "$" || c == sprintf("%c", 96)) printf "%s%s", bs, bs
+            else if (c == "%") printf "%%"
+            printf "%s", c
+        }
+        print "\""
+    }'
+}
+
+mode=
+data_dir=
+launcher=1
+force=0
+while [ "$#" -gt 0 ]; do
+    case $1 in
+        --engine-only|--data-dir|--data-dir=*)
+            [ -z "$mode" ] || die 'supply exactly one of --engine-only or --data-dir'
+            mode=$1
+            case $1 in
+                --data-dir)
+                    [ "$#" -ge 2 ] || die 'missing value for --data-dir'
+                    data_dir=$2
+                    shift
+                    ;;
+                --data-dir=*) data_dir=${1#*=} ;;
+            esac ;;
+        --no-launcher) launcher=0 ;;
+        --force) force=1 ;;
+        --yes) ;;
+        -h|--help) usage; exit 0 ;;
+        *) die "unknown option: $1 (see --help)" ;;
+    esac
+    shift
+done
+
+case $mode in
+    '') usage >&2; exit 1 ;;
+    --engine-only) ;;
+    *)
+        [ -d "$data_dir" ] || die '--data-dir requires an existing directory'
+        case $data_dir in
+            /*) ;;
+            *) cwd=$(pwd -P && printf '.')
+               data_dir=${cwd%??}/$data_dir ;;
+        esac ;;
+esac
+
+pkg_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
+docs='LICENSE README.md LEGAL.md THIRD_PARTY.md CHANGELOG.md CREDITS.md VERSION'
+for member in bin/sc3k-client bin/sc3k-dedicated $docs; do
+    [ -f "$pkg_dir/$member" ] || die "package file is missing: $member"
+done
+
+case ${HOME:-} in /*) ;; *) die 'HOME must be an absolute path' ;; esac
+data_home=${XDG_DATA_HOME:-$HOME/.local/share}
+case $data_home in /*) ;; *) die 'XDG_DATA_HOME must be an absolute path' ;; esac
+while [ "${data_home%/}" != "$data_home" ]; do data_home=${data_home%/}; done
+install_dir=$data_home/sc3k-open-port
+client=$install_dir/bin/sc3k-client
+dedicated=$install_dir/bin/sc3k-dedicated
+wrapper_dir=$HOME/.local/bin
+client_wrapper=$wrapper_dir/sc3k-client
+dedicated_wrapper=$wrapper_dir/sc3k-dedicated
+desktop=$data_home/applications/sc3k-open-port.desktop
+
+make_directory "$HOME/.local"
+make_directory "$wrapper_dir"
+make_directory "${data_home:-/}"
+make_directory "$install_dir"
+home_lock=$wrapper_dir/.sc3k-open-port.install.lock
+lock=$install_dir/.install.lock
+pending=
+home_lock_held=0
+install_lock_held=0
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+mkdir -- "$home_lock" || die 'could not acquire the home lock'
+home_lock_held=1
+mkdir -- "$lock" || die 'could not acquire the install lock'
+install_lock_held=1
+
+make_directory "$install_dir/bin"
+check_target "$client" 1
+check_target "$dedicated" 1
+for doc in $docs; do
+    check_target "$install_dir/$doc" 1
+done
+check_target "$client_wrapper" "$force"
+check_target "$dedicated_wrapper" "$force"
+if [ "$launcher" = 1 ]; then
+    case $client_wrapper in
+        *[[:cntrl:]]*) die 'launcher path contains a control character' ;;
+    esac
+    make_directory "$data_home/applications"
+    check_target "$desktop" "$force"
+fi
+
+publish "$client" 755 1 cat -- "$pkg_dir/bin/sc3k-client"
+publish "$dedicated" 755 1 cat -- "$pkg_dir/bin/sc3k-dedicated"
+for doc in $docs; do
+    publish "$install_dir/$doc" 644 1 cat -- "$pkg_dir/$doc"
+done
+publish "$client_wrapper" 755 "$force" write_client
+publish "$dedicated_wrapper" 755 "$force" write_dedicated
+if [ "$launcher" = 1 ]; then
+    publish "$desktop" 644 "$force" write_desktop
+fi
+printf 'Installed SC3K Open Port in %s\n' "$install_dir"
