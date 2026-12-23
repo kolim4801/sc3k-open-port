@@ -370,6 +370,7 @@ typedef struct {
     pthread_cond_t cond;
     const sc3k_city_state_t *prev;
     sc3k_city_state_t *next;
+    sc3k_world_meta_t meta;
     bool started, busy;
     bool pending, stop;
 } sim_pipe_t;
@@ -386,7 +387,7 @@ static void *pipe_worker(void *arg)
         const sc3k_city_state_t *prev = pipe->prev;
         sc3k_city_state_t *next = pipe->next;
         pthread_mutex_unlock(&pipe->mutex);
-        sc3k_sim_step_tick(prev, next, &world_meta);
+        sc3k_sim_step_tick(prev, next, &pipe->meta);
         pthread_mutex_lock(&pipe->mutex);
         pipe->pending = false;
         pthread_cond_signal(&pipe->cond);
@@ -411,11 +412,13 @@ static bool pipe_start(sim_pipe_t *pipe)
     return true;
 }
 
-static void pipe_launch(sim_pipe_t *pipe, const sc3k_city_state_t *prev, sc3k_city_state_t *next)
+static void pipe_launch(sim_pipe_t *pipe, const sc3k_city_state_t *prev,
+                        sc3k_city_state_t *next, const sc3k_world_meta_t *meta)
 {
     pthread_mutex_lock(&pipe->mutex);
     pipe->prev = prev;
     pipe->next = next;
+    pipe->meta = *meta;
     pipe->busy = true;
     pipe->pending = true;
     pthread_cond_signal(&pipe->cond);
@@ -429,6 +432,35 @@ static void pipe_wait(sim_pipe_t *pipe)
         pthread_cond_wait(&pipe->cond, &pipe->mutex);
     pthread_mutex_unlock(&pipe->mutex);
     pipe->busy = false;
+}
+
+static bool pipe_try_finish(sim_pipe_t *pipe)
+{
+    if (!pipe->busy) return false;
+    pthread_mutex_lock(&pipe->mutex);
+    bool done = !pipe->pending;
+    if (done) pipe->busy = false;
+    pthread_mutex_unlock(&pipe->mutex);
+    return done;
+}
+
+static void finish_sim_step(const sim_pipe_t *pipe, sc3k_city_state_t **front,
+                            sc3k_city_state_t **back, sc3k_world_meta_t *render_meta,
+                            sc3k_render_ctx_t *render,
+                            uint8_t last_cadastral_status[SC3K_GRID_CHUNKS][SC3K_GRID_CHUNKS],
+                            bool headless, sc3k_platform_t *plat,
+                            sc3k_ui_state_t *ui, sc3k_input_state_t *input)
+{
+    sc3k_city_state_t *prev = *front;
+    *front = *back;
+    *back = prev;
+    world_meta = pipe->meta;
+    sync_city_render_cache(render, &world_meta, *front, *back, last_cadastral_status);
+    *render_meta = world_meta;
+    if (!headless) {
+        input->map_size = world_meta.active_map_size;
+        sc3k_platform_refresh_cursor(plat, ui, input, render, *front);
+    }
 }
 
 static void pipe_shutdown(sim_pipe_t *pipe)
@@ -532,6 +564,7 @@ int main(int argc, char **argv)
     bool wait_peers_set = false;
     bool sim_ticks_set = false;
     int zoom = 2, rot = 0, frames = 0, width = 1280, height = 800;
+    int vsync_mode = 1;
     int workers = 0, sim_ticks = 0, host_port = 0, connect_port = 0, player_slot_arg = 1;
     int wait_peers = 0;
     sc3k_split_layout_t split = SC3K_SPLIT_NONE;
@@ -562,7 +595,7 @@ int main(int argc, char **argv)
                  !strcmp(arg, "--music") ||
                  !strcmp(arg, "--screenshot") || !strcmp(arg, "--zoom") ||
                  !strcmp(arg, "--rot") || !strcmp(arg, "--split") ||
-                 !strcmp(arg, "--frames") || !strcmp(arg, "--width") ||
+                 !strcmp(arg, "--frames") || !strcmp(arg, "--vsync") || !strcmp(arg, "--width") ||
                  !strcmp(arg, "--height") || !strcmp(arg, "--workers") ||
                  !strcmp(arg, "--sim-ticks") || !strcmp(arg, "--host") ||
                  !strcmp(arg, "--connect") || !strcmp(arg, "--player-slot") ||
@@ -576,6 +609,7 @@ int main(int argc, char **argv)
             else if (!strcmp(arg, "--zoom")) { if (!number(value, 0, 4, &zoom)) goto invalid; interactive_flags = true; }
             else if (!strcmp(arg, "--rot")) { if (!number(value, 0, 3, &rot)) goto invalid; interactive_flags = true; }
             else if (!strcmp(arg, "--frames")) { if (!number(value, 1, INT_MAX, &frames)) goto invalid; interactive_flags = true; }
+            else if (!strcmp(arg, "--vsync")) { if (!number(value, 0, 1, &vsync_mode)) goto invalid; interactive_flags = true; }
             else if (!strcmp(arg, "--width")) { if (!number(value, 1, INT_MAX, &width)) goto invalid; interactive_flags = true; }
             else if (!strcmp(arg, "--height")) { if (!number(value, 1, INT_MAX, &height)) goto invalid; interactive_flags = true; }
             else if (!strcmp(arg, "--workers")) {
@@ -686,6 +720,7 @@ invalid:
         (void)snprintf(title, sizeof(title), "SimCity 3000 - %s", city_info.city_name);
     plat = sc3k_platform_create(title, width, height, headless || gate || bench || bench_m6);
     if (!plat) { fprintf(stderr, "Could not create platform\n"); goto cleanup; }
+    if (!headless) (void)sc3k_platform_set_vsync(plat, vsync_mode);
     pixels = sc3k_platform_framebuffer(plat, &fb_width, &fb_height);
     render = sc3k_render_create(assets, pixels, fb_width, fb_height);
     ui.assets = assets;
@@ -943,21 +978,28 @@ invalid:
         for (int i = 0; !frames || i < frames; i += frames != 0) {
             uint64_t frame_start = headless ? 0 : sc3k_monotonic_ns();
             if (pipe.busy) {
-                pipe_wait(&pipe);
-                sc3k_city_state_t *prev = front;
-                front = back;
-                back = prev;
-                sync_city_render_cache(render, &world_meta, front, back, last_cadastral_status);
-                render_meta = world_meta;
-                if (!headless) {
-                    input.map_size = world_meta.active_map_size;
-                    sc3k_platform_refresh_cursor(plat, &ui, &input, render, front);
+                if (headless || frames) {
+                    pipe_wait(&pipe);
+                    finish_sim_step(&pipe, &front, &back, &render_meta, render,
+                                    last_cadastral_status, headless, plat, &ui, &input);
+                } else if (pipe_try_finish(&pipe)) {
+                    finish_sim_step(&pipe, &front, &back, &render_meta, render,
+                                    last_cadastral_status, headless, plat, &ui, &input);
                 }
+            }
+
+            bool last_frame = frames && i + 1 >= frames;
+            if (!headless && !net && pipe.busy &&
+                (ui.ctrl.menu_open || ui.ctrl.attach_open || ui.ctrl.radial_open || last_frame)) {
+                pipe_wait(&pipe);
+                finish_sim_step(&pipe, &front, &back, &render_meta, render,
+                                last_cadastral_status, headless, plat, &ui, &input);
             }
 
             sc3k_poll_edit_t edits[16];
             size_t edit_count = 0;
             bool can_queue_edits = !net || !connect_spec || client_connected;
+            bool queue_edits = net ? can_queue_edits : pipe.busy;
             if (!headless) input.map_size = world_meta.active_map_size;
             static sc3k_transit_line_t prev_transit[SC3K_MAX_TRANSIT_LINES];
             static sc3k_world_meta_t prev_net_ui_meta;
@@ -968,10 +1010,40 @@ invalid:
             uint16_t pre_poll_map_size = world_meta.active_map_size;
             bool polled = headless ? sc3k_platform_poll_basic(plat, &ui) :
                 sc3k_platform_poll_interactive(plat, &ui, &input, render, front, net ? &net_ui_meta : &world_meta,
-                                               (net && can_queue_edits) ? edits : NULL,
-                                               (net && can_queue_edits) ? 16 : 0, &edit_count);
+                                               queue_edits ? edits : NULL,
+                                               queue_edits ? 16 : 0, &edit_count);
             if (!polled && !ui.quit_requested) {
                 fprintf(stderr, "Platform polling failed\n"); goto cleanup;
+            }
+            if (!net && pipe.busy && edit_count > 0) {
+                pipe_wait(&pipe);
+                finish_sim_step(&pipe, &front, &back, &render_meta, render,
+                                last_cadastral_status, headless, plat, &ui, &input);
+                bool applied = false;
+                bool meta_applied = false;
+                for (size_t k = 0; k < edit_count; ++k) {
+                    if (edits[k].kind == SC3K_POLL_EDIT_CMD) {
+                        uint64_t prev_dirty[4];
+                        memcpy(prev_dirty, front->chunk_dirty_bits, sizeof(prev_dirty));
+                        if (sc3k_sim_apply_command(front, &world_meta, &edits[k].cmd) >= 0) {
+                            sc3k_render_invalidate_cmd(render, front, &world_meta, &edits[k].cmd,
+                                                      pre_poll_map_size, prev_dirty);
+                            applied = true;
+                        }
+                    } else if (edits[k].kind == SC3K_POLL_EDIT_TRANSIT) {
+                        if (edits[k].slot < SC3K_MAX_TRANSIT_LINES) {
+                            (void)sc3k_transit_upsert_line(&world_meta, edits[k].slot, &edits[k].transit);
+                            meta_applied = true;
+                        }
+                    } else if (edits[k].kind == SC3K_POLL_EDIT_TRADE) {
+                        (void)sc3k_trade_upsert_contract(&world_meta, front, &edits[k].trade);
+                        meta_applied = true;
+                    }
+                }
+                if (meta_applied)
+                    render_meta = world_meta;
+                if (applied)
+                    sc3k_platform_refresh_cursor(plat, &ui, &input, render, front);
             }
             frame_dirty = true;
             if (net && !can_queue_edits) {
@@ -1124,18 +1196,17 @@ invalid:
                         }
                     }
                 } else {
-                    bool applied = edit_count > 0;
-                    bool map_changed = applied || world_meta.active_map_size != pre_poll_map_size ||
+                    bool map_changed = world_meta.active_map_size != pre_poll_map_size ||
                         memcmp(last_cadastral_status, front->cadastral_status, sizeof(last_cadastral_status)) != 0;
                     if (map_changed) {
                         memcpy(last_cadastral_status, front->cadastral_status, sizeof(last_cadastral_status));
                         sc3k_render_invalidate_all(render);
                     }
                     render_meta = world_meta;
-                    if (!ui.quit_requested && tick_due) {
+                    if (!ui.quit_requested && tick_due && !pipe.busy) {
                         ui.sim_single_step = false;
                         next_tick_ns = now + UINT64_C(50000000) / speed;
-                        if (frames && i + 1 >= frames) {
+                        if (last_frame) {
                             sc3k_sim_step_tick(front, back, &world_meta);
                             sc3k_city_state_t *prev = front;
                             front = back;
@@ -1145,7 +1216,7 @@ invalid:
                             input.map_size = world_meta.active_map_size;
                             sc3k_platform_refresh_cursor(plat, &ui, &input, render, front);
                         } else {
-                            pipe_launch(&pipe, front, back);
+                            pipe_launch(&pipe, front, back, &world_meta);
                         }
                     }
                 }
@@ -1179,18 +1250,29 @@ invalid:
             rendered_front = front; rendered_tick = render_meta.current_tick;
             if (music) {
                 int16_t audio[2 * (MUSIC_RATE / 10)];
-                uint64_t now = sc3k_monotonic_ns();
-                if (!now) { fprintf(stderr, "Audio clock failed\n"); goto cleanup; }
-                /* Prime the audio queue, then produce samples at the playback rate. */
-                size_t audio_frames = 1024;
-                if (last_audio_ns) {
-                    uint64_t elapsed = now - last_audio_ns;
-                    if (elapsed > ns_per_second / 10) elapsed = ns_per_second / 10;
-                    uint64_t samples = elapsed * MUSIC_RATE + audio_remainder;
-                    audio_frames = (size_t)(samples / ns_per_second);
-                    audio_remainder = samples % ns_per_second;
+                int queued = sc3k_platform_audio_queued_frames(plat);
+                size_t audio_frames;
+                if (queued >= 0) {
+                    enum { AUDIO_TARGET_FRAMES = 2048 };
+                    size_t max_frames = sizeof(audio) / (2 * sizeof(int16_t));
+                    audio_frames = queued < AUDIO_TARGET_FRAMES ? (size_t)(AUDIO_TARGET_FRAMES - queued) : 0;
+                    if (audio_frames > max_frames) audio_frames = max_frames;
+                    last_audio_ns = 0;
+                    audio_remainder = 0;
+                } else {
+                    uint64_t now = sc3k_monotonic_ns();
+                    if (!now) { fprintf(stderr, "Audio clock failed\n"); goto cleanup; }
+                    /* Prime the audio queue, then produce samples at the playback rate. */
+                    audio_frames = 1024;
+                    if (last_audio_ns) {
+                        uint64_t elapsed = now - last_audio_ns;
+                        if (elapsed > ns_per_second / 10) elapsed = ns_per_second / 10;
+                        uint64_t samples = elapsed * MUSIC_RATE + audio_remainder;
+                        audio_frames = (size_t)(samples / ns_per_second);
+                        audio_remainder = samples % ns_per_second;
+                    }
+                    last_audio_ns = now;
                 }
-                last_audio_ns = now;
                 if (audio_frames) {
                     sc3k_audio_mixer_render(&mixer, audio, audio_frames);
                     if (!sc3k_platform_audio_push(plat, audio, audio_frames)) {
@@ -1198,9 +1280,18 @@ invalid:
                     }
                 }
             }
-            if (!frames && frame_start && sc3k_monotonic_ns() - frame_start < UINT64_C(1000000)) {
-                const struct timespec delay = { .tv_nsec = 1000000 };
-                (void)nanosleep(&delay, NULL);
+            if (!frames && !headless && frame_start) {
+                if (vsync_mode && !sc3k_platform_vsync_enabled(plat)) {
+                    uint64_t elapsed = sc3k_monotonic_ns() - frame_start;
+                    if (elapsed < UINT64_C(8333333)) {
+                        uint64_t rem = UINT64_C(8333333) - elapsed;
+                        const struct timespec delay = { .tv_nsec = (long)rem };
+                        (void)nanosleep(&delay, NULL);
+                    }
+                } else if (!vsync_mode && sc3k_monotonic_ns() - frame_start < UINT64_C(1000000)) {
+                    const struct timespec delay = { .tv_nsec = 1000000 };
+                    (void)nanosleep(&delay, NULL);
+                }
             }
         }
         bool flush_stepped = false;

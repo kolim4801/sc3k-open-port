@@ -1,32 +1,32 @@
 # sc3k-open-port — C23 + Ada 2022 city simulation with authentic SimCity 3000 Unlimited runtime UI
 
-> **v0.2.2 Early Preview — Active Development**
-> Linux `x86_64` and ARM64 (`aarch64`) `.run` and `.tar.gz` packages and a source archive are available. `x86_64` ships the full SDL3 GUI, Audio, Headless, and Dedicated Server; `aarch64` v0.2.2 ships headless/dedicated with `SC3K_HAS_SDL3=0`. Windows and macOS builds are not shipped yet. GPL-3.0-or-later; zero game data is shipped. Supply your own legally owned *SimCity 3000 Unlimited* installation.
+> **v0.2.3 Early Preview — Active Development**
+> Linux `x86_64` and ARM64 (`aarch64`) `.run` and `.tar.gz` packages and a source archive are available. `x86_64` ships the full SDL3 GUI, Audio, Headless, and Dedicated Server; `aarch64` ships the full SDL3 GUI, Audio, Headless, and Dedicated Server (`SC3K_AARCH64_SDL3=1`, with zero-SDL3 `sc3k-dedicated`). Windows and macOS builds are not shipped yet. GPL-3.0-or-later; zero game data is shipped. Supply your own legally owned *SimCity 3000 Unlimited* installation.
 
 [Project Website](https://goodoldgames.dev/en/page/simcity-3000) · [Public Source Repo](https://github.com/kolim4801/sc3k-open-port) · [Original Game (GOG.com)](https://www.gog.com/en/game/simcity_3000_unlimited) · [Bug Forum](https://goodoldgames.dev/en/social/hashtag/bugreport?content_type=thread) · [Donate](https://goodoldgames.dev/en/page/donate)
 
-## Downloads (v0.2.2)
+## Downloads (v0.2.3)
 
-Download from [GitHub Releases](https://github.com/kolim4801/sc3k-open-port/releases/tag/v0.2.2); see also the [project website](https://goodoldgames.dev/en/page/simcity-3000).
+Download from [GitHub Releases](https://github.com/kolim4801/sc3k-open-port/releases/tag/v0.2.3); see also the [project website](https://goodoldgames.dev/en/page/simcity-3000).
 
-- `sc3k-open-port-0.2.2-linux-x86_64.run` (~615 KiB): self-extracting installer.
-- `sc3k-open-port-0.2.2-linux-x86_64.tar.gz` (~614 KiB): portable archive.
-- `sc3k-open-port-0.2.2-linux-aarch64.run` (~578 KiB): self-extracting headless/dedicated installer.
-- `sc3k-open-port-0.2.2-linux-aarch64.tar.gz` (~576 KiB): portable headless/dedicated archive.
-- `sc3k-open-port-0.2.2-src.tar.gz`: committed clean-room source archive.
-- `sc3k-open-port-0.2.2-SHA256SUMS.txt`: combined SHA-256 checksums for all five archives.
+- `sc3k-open-port-0.2.3-linux-x86_64.run` (~626 KiB): self-extracting installer.
+- `sc3k-open-port-0.2.3-linux-x86_64.tar.gz` (~624 KiB): portable archive.
+- `sc3k-open-port-0.2.3-linux-aarch64.run` (~609 KiB): self-extracting full SDL3 GUI/headless/dedicated installer.
+- `sc3k-open-port-0.2.3-linux-aarch64.tar.gz` (~608 KiB): portable full SDL3 GUI/headless/dedicated archive.
+- `sc3k-open-port-0.2.3-src.tar.gz`: committed clean-room source archive.
+- `sc3k-open-port-0.2.3-SHA256SUMS.txt`: combined SHA-256 checksums for all five archives.
 
 ## Installer Quickstart (`.run`)
 
 ```sh
-sha256sum -c sc3k-open-port-0.2.2-SHA256SUMS.txt --ignore-missing
-sh ./sc3k-open-port-0.2.2-linux-x86_64.run --data-dir /path/to/simcity-3000-unlimited
+sha256sum -c sc3k-open-port-0.2.3-SHA256SUMS.txt --ignore-missing
+sh ./sc3k-open-port-0.2.3-linux-x86_64.run --data-dir /path/to/simcity-3000-unlimited
 "$HOME/.local/bin/sc3k-client" --load-city "/path/to/simcity-3000-unlimited/Cities/Berlin, Germany.sc3"
 ```
 
 The installer also supports `--engine-only`, `--no-launcher`, and `--force`.
 
-## Verified Real-Hardware Results (v0.2.2)
+## Verified Real-Hardware Results (v0.2.3)
 
 | System | Results |
 | --- | --- |

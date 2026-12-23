@@ -390,6 +390,7 @@ bool sc3k_ui_handle_event(sc3k_ui_state_t *ui, sc3k_city_state_t *city, sc3k_wor
 bool sc3k_ui_layout_rects(const sc3k_ui_state_t *ui, int fb_w, int fb_h, sc3k_ui_rect_t *tab_rects_6, sc3k_ui_rect_t *item_dec_rects, sc3k_ui_rect_t *item_inc_rects, size_t max_items, sc3k_ui_rect_t *menu_btn, sc3k_ui_rect_t *confirm_btn);
 void sc3k_ui_update_ticker(sc3k_ui_state_t *ui, const sc3k_city_state_t *city, const sc3k_world_meta_t *meta, uint32_t dt_ms);
 void sc3k_ui_render(uint32_t *fb, int fb_w, int fb_h, const sc3k_city_state_t *city, const sc3k_ui_state_t *ui);
+void sc3k_ui_invalidate_minimap(void);
 void sc3k_ui_attach_open(sc3k_ui_state_t *ui, uint8_t joining_slot);
 bool sc3k_ui_attach_layout_rects(const sc3k_ui_state_t *ui, int fb_w, int fb_h,
                                 sc3k_ui_rect_t item_dec[6], sc3k_ui_rect_t item_inc[6],
@@ -412,17 +413,27 @@ void sc3k_platform_refresh_cursor(
     sc3k_platform_t *plat, sc3k_ui_state_t *ui, sc3k_input_state_t *input,
     sc3k_render_ctx_t *render, const sc3k_city_state_t *city);
 bool sc3k_platform_present(sc3k_platform_t *plat);
+bool sc3k_platform_set_vsync(sc3k_platform_t *plat, int mode);
+bool sc3k_platform_vsync_enabled(const sc3k_platform_t *plat);
 bool sc3k_platform_audio_push(sc3k_platform_t *plat, const int16_t *stereo_i16, size_t frames);
+int sc3k_platform_audio_queued_frames(const sc3k_platform_t *plat);
 
 sc3k_render_ctx_t *sc3k_render_create(sc3k_assets_t *assets, uint32_t *framebuffer, int width, int height);
 void sc3k_render_destroy(sc3k_render_ctx_t *ctx);
 void sc3k_render_resize(sc3k_render_ctx_t *ctx, uint32_t *framebuffer, int width, int height);
 void sc3k_render_invalidate_all(sc3k_render_ctx_t *ctx);
 void sc3k_render_invalidate_chunks(sc3k_render_ctx_t *ctx, const uint64_t dirty_bits[4], int map_size, bool invalidate_water);
+void sc3k_render_invalidate_cmd(
+    sc3k_render_ctx_t *ctx, const sc3k_city_state_t *city, const sc3k_world_meta_t *meta,
+    const sc3k_tool_command_t *cmd, uint16_t prev_map_size, const uint64_t prev_dirty[4]);
 bool sc3k_render_screen_to_tile(
     const sc3k_render_ctx_t *ctx, const sc3k_city_state_t *city,
     const sc3k_ui_state_t *ui, int screen_x, int screen_y,
     uint16_t *out_x, uint16_t *out_y, int *out_view);
+bool sc3k_render_screen_to_world_f(
+    const sc3k_render_ctx_t *ctx, const sc3k_city_state_t *city,
+    const sc3k_ui_state_t *ui, int view, float screen_x, float screen_y,
+    float *out_wx, float *out_wz);
 uint64_t sc3k_monotonic_ns(void);
 
 void sc3k_cadastral_embed_256_to_1024(sc3k_city_state_t *state,

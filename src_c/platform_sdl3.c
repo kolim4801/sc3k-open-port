@@ -29,6 +29,7 @@ struct sc3k_platform {
     SDL_Renderer *renderer;
     SDL_Texture *texture;
     SDL_AudioStream *audio_stream;
+    bool vsync_enabled;
     sc3k_gamepad_t *gamepads;
     bool mid_btn_down;
     float mid_drag_dist;
@@ -49,7 +50,9 @@ struct sc3k_platform {
     bool mouse_dragging;
     SDL_JoystickID drag_gamepad;
     bool has_drag_gamepad;
-    uint64_t last_pad_ns;
+    uint64_t last_pan_ns;
+    float kb_vel_x, kb_vel_y;
+    bool mouse_moved_since_focus;
 #endif
 };
 
@@ -205,13 +208,28 @@ sc3k_platform_t *sc3k_platform_create(const char *title, int width, int height,
         plat->renderer = SDL_CreateRenderer(plat->window, NULL);
         if (!plat->renderer)
             goto fail;
+        (void)sc3k_platform_set_vsync(plat, 1);
+        int pw = 0, ph = 0;
+        if (SDL_GetWindowSizeInPixels(plat->window, &pw, &ph) &&
+            pw > 0 && ph > 0 && (pw != width || ph != height)) {
+            if (!framebuffer_size(pw, ph, &bytes))
+                goto fail;
+            uint32_t *pixels = calloc(1, bytes);
+            if (!pixels)
+                goto fail;
+            free(plat->framebuffer);
+            plat->framebuffer = pixels;
+            plat->width = pw;
+            plat->height = ph;
+        }
         plat->scale = SDL_GetWindowDisplayScale(plat->window);
         if (plat->scale <= 0.0f)
             plat->scale = 1.0f;
         plat->texture = SDL_CreateTexture(plat->renderer, SDL_PIXELFORMAT_RGBA32,
-                                          SDL_TEXTUREACCESS_STREAMING, width, height);
+                                          SDL_TEXTUREACCESS_STREAMING, plat->width, plat->height);
         if (!plat->texture)
             goto fail;
+        (void)SDL_SetTextureScaleMode(plat->texture, SDL_SCALEMODE_NEAREST);
     }
 #else
     (void)title;
@@ -257,6 +275,90 @@ bool sc3k_platform_audio_push(sc3k_platform_t *plat, const int16_t *stereo_i16, 
     (void)plat; (void)stereo_i16; (void)frames;
     return true;
 #endif
+}
+
+int sc3k_platform_audio_queued_frames(const sc3k_platform_t *plat)
+{
+#if SC3K_HAS_SDL3
+    if (!plat || !plat->audio_stream) return -1;
+    int bytes = SDL_GetAudioStreamQueued(plat->audio_stream);
+    return bytes < 0 ? -1 : bytes / 4;
+#else
+    (void)plat;
+    return -1;
+#endif
+}
+
+bool sc3k_platform_set_vsync(sc3k_platform_t *plat, int mode)
+{
+#if SC3K_HAS_SDL3
+    if (!plat || !plat->renderer) return false;
+    if (mode == 0) {
+        if (!SDL_SetRenderVSync(plat->renderer, SDL_RENDERER_VSYNC_DISABLED))
+            return false;
+        plat->vsync_enabled = false;
+    } else {
+        if (!SDL_SetRenderVSync(plat->renderer, SDL_RENDERER_VSYNC_ADAPTIVE) &&
+            !SDL_SetRenderVSync(plat->renderer, 1))
+            return false;
+        int v = 0;
+        plat->vsync_enabled = !SDL_GetRenderVSync(plat->renderer, &v) || v != 0;
+    }
+    return true;
+#else
+    (void)plat; (void)mode;
+    return false;
+#endif
+}
+
+bool sc3k_platform_vsync_enabled(const sc3k_platform_t *plat)
+{
+#if SC3K_HAS_SDL3
+    return plat && plat->vsync_enabled;
+#else
+    (void)plat;
+    return false;
+#endif
+}
+
+void sc3k_render_invalidate_cmd(
+    sc3k_render_ctx_t *ctx, const sc3k_city_state_t *city, const sc3k_world_meta_t *meta,
+    const sc3k_tool_command_t *cmd, uint16_t prev_map_size, const uint64_t prev_dirty[4])
+{
+    if (!ctx || !city || !meta || !cmd) return;
+    if (cmd->cmd_kind == SC3K_CMD_UNDO_LAST || cmd->cmd_kind == SC3K_CMD_TERRAFORM ||
+        cmd->cmd_kind == SC3K_CMD_STAMP_BLUEPRINT || cmd->cmd_kind == SC3K_CMD_COMMIT_GHOSTS ||
+        meta->active_map_size != prev_map_size) {
+        sc3k_render_invalidate_all(ctx);
+        return;
+    }
+
+    uint64_t touched[4] = {0};
+    int n = meta->active_map_size;
+    if (n > SC3K_MAX_SIZE) n = SC3K_MAX_SIZE;
+    if (n > 0) {
+        int x0 = (cmd->start_x < cmd->end_x ? cmd->start_x : cmd->end_x) - 2;
+        int z0 = (cmd->start_y < cmd->end_y ? cmd->start_y : cmd->end_y) - 2;
+        int x1 = (cmd->start_x > cmd->end_x ? cmd->start_x : cmd->end_x) + 4;
+        int z1 = (cmd->start_y > cmd->end_y ? cmd->start_y : cmd->end_y) + 4;
+        if (x0 < 0) x0 = 0;
+        if (z0 < 0) z0 = 0;
+        if (x1 >= n) x1 = n - 1;
+        if (z1 >= n) z1 = n - 1;
+        if (x0 <= x1 && z0 <= z1) {
+            for (int cz = z0 / SC3K_CHUNK_SIZE; cz <= z1 / SC3K_CHUNK_SIZE; ++cz) {
+                for (int cx = x0 / SC3K_CHUNK_SIZE; cx <= x1 / SC3K_CHUNK_SIZE; ++cx) {
+                    int idx = cz * SC3K_GRID_CHUNKS + cx;
+                    touched[idx / 64] |= UINT64_C(1) << (idx % 64);
+                }
+            }
+        }
+    }
+    if (prev_dirty) {
+        for (size_t i = 0; i < 4; ++i)
+            touched[i] |= city->chunk_dirty_bits[i] & ~prev_dirty[i];
+    }
+    sc3k_render_invalidate_chunks(ctx, touched, meta->active_map_size, false);
 }
 
 uint32_t *sc3k_platform_framebuffer(sc3k_platform_t *plat, int *out_w, int *out_h)
@@ -314,12 +416,31 @@ static bool resize_framebuffer(sc3k_platform_t *plat, int width, int height)
         free(pixels);
         return false;
     }
+    (void)SDL_SetTextureScaleMode(texture, SDL_SCALEMODE_NEAREST);
     SDL_DestroyTexture(plat->texture);
     free(plat->framebuffer);
     plat->texture = texture;
     plat->framebuffer = pixels;
     plat->width = width;
     plat->height = height;
+    return true;
+}
+
+static bool resize_for_window_event(sc3k_platform_t *plat, const SDL_WindowEvent *event,
+                                    sc3k_render_ctx_t *render)
+{
+    int pw = 0, ph = 0;
+    if (!plat->window || !SDL_GetWindowSizeInPixels(plat->window, &pw, &ph) ||
+        pw <= 0 || ph <= 0) {
+        pw = event->data1;
+        ph = event->data2;
+    }
+    if (pw <= 0 || ph <= 0 || (pw == plat->width && ph == plat->height))
+        return true;
+    if (!resize_framebuffer(plat, pw, ph))
+        return false;
+    if (render)
+        sc3k_render_resize(render, plat->framebuffer, pw, ph);
     return true;
 }
 
@@ -422,12 +543,13 @@ bool sc3k_platform_poll_basic(sc3k_platform_t *plat, sc3k_ui_state_t *ui)
         SDL_Event event;
         sc3k_viewport_cam_t *cam = &ui->viewports[0];
         while (SDL_PollEvent(&event)) {
+            (void)SDL_ConvertEventToRenderCoordinates(plat->renderer, &event);
             switch (event.type) {
             case SDL_EVENT_QUIT:
             case SDL_EVENT_WINDOW_CLOSE_REQUESTED: ui->quit_requested = true; break;
             case SDL_EVENT_WINDOW_RESIZED:
-                if (!resize_framebuffer(plat, event.window.data1, event.window.data2))
-                    return false;
+            case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+                if (!resize_for_window_event(plat, &event.window, NULL)) return false;
                 break;
             case SDL_EVENT_KEY_DOWN: handle_key(ui, 0, event.key.key); break;
             case SDL_EVENT_MOUSE_MOTION:
@@ -588,10 +710,9 @@ static sc3k_world_meta_t *editable_meta_for_ui(const sc3k_ui_state_t *ui, sc3k_w
 static void interactive_key(sc3k_platform_t *plat, sc3k_ui_state_t *ui,
                             sc3k_input_state_t *input, sc3k_city_state_t *city,
                             sc3k_world_meta_t *meta, const SDL_KeyboardEvent *key,
-                            sc3k_tool_command_t *cmd)
+                            sc3k_tool_command_t *cmd, bool block_ui_mutate)
 {
     int active_view = active_view_for_ui(plat, ui);
-    sc3k_viewport_cam_t *cam = &ui->viewports[active_view];
     sc3k_ui_event_t ev = { .source_device = SC3K_INPUT_MOUSE_KB };
 
     if (input && !input->dragging)
@@ -672,13 +793,9 @@ static void interactive_key(sc3k_platform_t *plat, sc3k_ui_state_t *ui,
         }
         if (ui->ctrl.radial_open || (input && input->radial_open)) return;
 
-        float step = (float)(32 >> cam->zoom);
-        if (step < 2.0f) step = 2.0f;
         switch (key->key) {
-        case SDLK_W: case SDLK_UP: pan(cam, 0, -step); break;
-        case SDLK_S: case SDLK_DOWN: pan(cam, 0, step); break;
-        case SDLK_A: case SDLK_LEFT: pan(cam, -step, 0); break;
-        case SDLK_D: case SDLK_RIGHT: pan(cam, step, 0); break;
+        case SDLK_W: case SDLK_UP: case SDLK_S: case SDLK_DOWN:
+        case SDLK_A: case SDLK_LEFT: case SDLK_D: case SDLK_RIGHT: return;
         case SDLK_4:
             if (key->repeat) break;
             if (input) {
@@ -727,7 +844,9 @@ static void interactive_key(sc3k_platform_t *plat, sc3k_ui_state_t *ui,
         return;
     }
 
-    if (sc3k_ui_handle_event(ui, city, editable_meta_for_ui(ui, meta), cmd, &ev, plat->width, plat->height) &&
+    if (sc3k_ui_handle_event(ui, block_ui_mutate ? NULL : city,
+                             block_ui_mutate ? NULL : editable_meta_for_ui(ui, meta),
+                             cmd, &ev, plat->width, plat->height) &&
         cmd->cmd_kind == 0)
         apply_pending_ui_tool(plat, ui, input, cmd);
     if (ui->ctrl.menu_open || ui->ctrl.attach_open) {
@@ -929,10 +1048,12 @@ bool sc3k_platform_poll_interactive(
     (void)max_edits;
 #else
     size_t count = 0;
+    bool sp_worker_busy = (!ui->net_multiplayer && out_edits != NULL);
     SDL_Event event;
     const sc3k_world_meta_t *saved_ui_meta = ui->world_meta;
     if (meta) ui->world_meta = meta;
     while (plat->sdl_initialized && !ui->quit_requested && (!out_edits || !max_edits || count < max_edits) && SDL_PollEvent(&event)) {
+        (void)SDL_ConvertEventToRenderCoordinates(plat->renderer, &event);
         ui->last_meta_edit.kind = SC3K_POLL_EDIT_NONE;
         uint16_t prev_map_size = meta ? meta->active_map_size : 0;
         bool modal_was_open = ui_modal_open(ui);
@@ -968,7 +1089,10 @@ bool sc3k_platform_poll_interactive(
             plat->touch_panning = false;
             plat->mouse_dragging = false;
             plat->has_drag_gamepad = false;
-            plat->last_pad_ns = 0;
+            plat->last_pan_ns = 0;
+            plat->kb_vel_x = 0.0f;
+            plat->kb_vel_y = 0.0f;
+            plat->mouse_moved_since_focus = false;
             plat->radial_trigger_down = false;
             for (sc3k_gamepad_t *gp = plat->gamepads; gp; gp = gp->next) {
                 gp->stick_x = 0.0f;
@@ -992,32 +1116,31 @@ bool sc3k_platform_poll_interactive(
             break;
         case SDL_EVENT_WINDOW_FOCUS_GAINED:
             if (plat->window_unfocused)
-                plat->last_pad_ns = 0;
+                plat->last_pan_ns = 0;
             plat->window_unfocused = false;
             resync_gamepad_sticks(plat);
             break;
         case SDL_EVENT_WINDOW_SHOWN:
         case SDL_EVENT_WINDOW_RESTORED:
-            if (!plat->window || (SDL_GetWindowFlags(plat->window) & SDL_WINDOW_INPUT_FOCUS)) {
+            if (!plat->window || SDL_GetKeyboardFocus() == plat->window) {
                 if (plat->window_unfocused)
-                    plat->last_pad_ns = 0;
+                    plat->last_pan_ns = 0;
                 plat->window_unfocused = false;
                 resync_gamepad_sticks(plat);
             }
             break;
         case SDL_EVENT_WINDOW_RESIZED:
-            if (!resize_framebuffer(plat, event.window.data1, event.window.data2)) {
+        case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+            if (!resize_for_window_event(plat, &event.window, render)) {
                 ui->world_meta = saved_ui_meta;
                 return false;
             }
-            if (render)
-                sc3k_render_resize(render, plat->framebuffer, plat->width, plat->height);
             break;
         case SDL_EVENT_KEY_DOWN:
             if (event.key.key == SDLK_LSHIFT || event.key.key == SDLK_RSHIFT)
                 update_shift_modifier(plat, ui, input, event.key.key, true);
             else
-                interactive_key(plat, ui, input, city, meta, &event.key, &cmd);
+                interactive_key(plat, ui, input, city, meta, &event.key, &cmd, sp_worker_busy);
             break;
         case SDL_EVENT_KEY_UP:
             update_shift_modifier(plat, ui, input, event.key.key, false);
@@ -1032,7 +1155,9 @@ bool sc3k_platform_poll_interactive(
                 sc3k_ui_event_t ev = { .kind = SC3K_UI_EV_MOUSE_CLICK,
                                        .source_device = SC3K_INPUT_MOUSE_KB, .x = sx, .y = sy };
                 if (ui->show_debug_hud &&
-                    sc3k_ui_handle_event(ui, city, editable_meta_for_ui(ui, meta), &cmd, &ev, plat->width, plat->height)) {
+                    sc3k_ui_handle_event(ui, sp_worker_busy ? NULL : city,
+                                         sp_worker_busy ? NULL : editable_meta_for_ui(ui, meta),
+                                         &cmd, &ev, plat->width, plat->height)) {
                     apply_pending_ui_tool(plat, ui, input, &cmd);
                     if (ui_modal_open(ui)) cancel_active_drag(plat, ui, input);
                     break;
@@ -1076,6 +1201,7 @@ bool sc3k_platform_poll_interactive(
             break;
         case SDL_EVENT_MOUSE_MOTION:
             if (event.motion.which == SDL_TOUCH_MOUSEID) break;
+            plat->mouse_moved_since_focus = true;
             plat->mouse_x = (int)event.motion.x;
             plat->mouse_y = (int)event.motion.y;
             plat->has_mouse = true;
@@ -1174,9 +1300,23 @@ bool sc3k_platform_poll_interactive(
                 force_mouse_refresh = true;
                 refresh_from_mouse = true;
                 sc3k_viewport_cam_t *view = pointer_camera(ui, plat, event.wheel.mouse_x, event.wheel.mouse_y);
-                plat->active_view = (view == &ui->viewports[1]) ? 1 : 0;
+                int view_idx = (view == &ui->viewports[1]) ? 1 : 0;
+                plat->active_view = view_idx;
+                uint8_t old_zoom = view->zoom;
+                float wx0 = 0.0f, wz0 = 0.0f, wx1 = 0.0f, wz1 = 0.0f;
+                bool have_anchor = render && city &&
+                    sc3k_render_screen_to_world_f(render, city, ui, view_idx,
+                                                  event.wheel.mouse_x, event.wheel.mouse_y, &wx0, &wz0);
                 bool zoom_in = (event.wheel.y > 0.0f) != (event.wheel.direction == SDL_MOUSEWHEEL_FLIPPED);
                 zoom(view, zoom_in ? 1 : -1);
+                if (have_anchor && view->zoom != old_zoom) {
+                    for (int pass = 0; pass < 2; ++pass) {
+                        if (!sc3k_render_screen_to_world_f(render, city, ui, view_idx,
+                                                          event.wheel.mouse_x, event.wheel.mouse_y,
+                                                          &wx1, &wz1)) break;
+                        pan(view, wx0 - wx1, wz0 - wz1);
+                    }
+                }
             }
             break;
         }
@@ -1213,7 +1353,9 @@ bool sc3k_platform_poll_interactive(
                 sc3k_ui_event_t ev = { .kind = SC3K_UI_EV_TOUCH_TAP,
                                        .source_device = SC3K_INPUT_TOUCH, .x = sx, .y = sy };
                 if (ui->show_debug_hud &&
-                    sc3k_ui_handle_event(ui, city, editable_meta_for_ui(ui, meta), &cmd, &ev, plat->width, plat->height)) {
+                    sc3k_ui_handle_event(ui, sp_worker_busy ? NULL : city,
+                                         sp_worker_busy ? NULL : editable_meta_for_ui(ui, meta),
+                                         &cmd, &ev, plat->width, plat->height)) {
                     apply_pending_ui_tool(plat, ui, input, &cmd);
                     if (ui_modal_open(ui)) cancel_active_drag(plat, ui, input);
                     break;
@@ -1392,12 +1534,16 @@ bool sc3k_platform_poll_interactive(
             if (out_edits && max_edits) {
                 emit_edit(out_edits, max_edits, &count,
                           (sc3k_poll_edit_t){ .kind = SC3K_POLL_EDIT_CMD, .cmd = cmd });
-            } else if (!ui->net_multiplayer && city && meta &&
-                       sc3k_sim_apply_command(city, meta, &cmd) >= 0) {
-                ++count;
-                if (render) sc3k_render_invalidate_all(render);
-                if (!clear_cursor && !ui_modal_open(ui))
-                    refresh_mouse_cursor(plat, ui, input, render, city, false);
+            } else if (!ui->net_multiplayer && city && meta) {
+                uint64_t prev_dirty[4];
+                memcpy(prev_dirty, city->chunk_dirty_bits, sizeof(prev_dirty));
+                if (sc3k_sim_apply_command(city, meta, &cmd) >= 0) {
+                    ++count;
+                    if (render)
+                        sc3k_render_invalidate_cmd(render, city, meta, &cmd, prev_map_size, prev_dirty);
+                    if (!clear_cursor && !ui_modal_open(ui))
+                        refresh_mouse_cursor(plat, ui, input, render, city, false);
+                }
             }
         }
         if (out_edit_count) *out_edit_count = count;
@@ -1411,20 +1557,56 @@ bool sc3k_platform_poll_interactive(
     if (stick_x < -1.0f) stick_x = -1.0f;
     if (stick_y > 1.0f) stick_y = 1.0f;
     if (stick_y < -1.0f) stick_y = -1.0f;
-    if (!plat->window_unfocused && !ui_modal_open(ui) &&
-        (stick_x != 0.0f || stick_y != 0.0f)) {
+    if (!plat->window_unfocused && !ui_modal_open(ui)) {
         uint64_t now = sc3k_monotonic_ns();
-        float scale = 1.0f;
-        if (now && plat->last_pad_ns && now > plat->last_pad_ns) {
-            uint64_t dt_ns = now - plat->last_pad_ns;
-            if (dt_ns > UINT64_C(50000000)) dt_ns = UINT64_C(50000000);
-            scale = (float)dt_ns * (60.0f / 1e9f);
+        float dt_s = 0.0f;
+        if (plat->last_pan_ns && now > plat->last_pan_ns)
+            dt_s = fminf((float)(now - plat->last_pan_ns) * 1.0e-9f, 0.05f);
+        plat->last_pan_ns = now;
+
+        const bool *keys = SDL_GetKeyboardState(NULL);
+        float dir_x = (keys[SDL_SCANCODE_D] || keys[SDL_SCANCODE_RIGHT]) -
+                      (keys[SDL_SCANCODE_A] || keys[SDL_SCANCODE_LEFT]);
+        float dir_y = (keys[SDL_SCANCODE_S] || keys[SDL_SCANCODE_DOWN]) -
+                      (keys[SDL_SCANCODE_W] || keys[SDL_SCANCODE_UP]);
+        if (dir_x != 0.0f && dir_y != 0.0f) {
+            dir_x *= 0.70710678f;
+            dir_y *= 0.70710678f;
         }
-        plat->last_pad_ns = now;
-        pan(&ui->viewports[0], stick_x * 8.0f * scale, stick_y * 8.0f * scale);
-        refresh_mouse_cursor(plat, ui, input, render, city, false);
+        if (dir_x == 0.0f && dir_y == 0.0f &&
+            plat->mouse_moved_since_focus && plat->has_mouse &&
+            !plat->mouse_dragging && !plat->pan_btn_mask &&
+            !point_over_hud(ui, plat, plat->mouse_x, plat->mouse_y)) {
+            if (plat->mouse_x < 12) dir_x = -1.0f;
+            else if (!ui->show_debug_hud && plat->mouse_x >= plat->width - 12) dir_x = 1.0f;
+            if (plat->mouse_y < 12) dir_y = -1.0f;
+            else if (!ui->show_debug_hud && plat->mouse_y >= plat->height - 12) dir_y = 1.0f;
+        }
+
+        float speed = 900.0f * (plat->shift_held_mask ? 1.6f : 1.0f);
+        float target_x = dir_x * speed;
+        float target_y = dir_y * speed;
+        float alpha = dt_s > 0.0f ? (1.0f - expf(-18.0f * dt_s)) : 0.0f;
+        plat->kb_vel_x += (target_x - plat->kb_vel_x) * alpha;
+        plat->kb_vel_y += (target_y - plat->kb_vel_y) * alpha;
+        if (target_x == 0.0f && fabsf(plat->kb_vel_x) < 1.0f) plat->kb_vel_x = 0.0f;
+        if (target_y == 0.0f && fabsf(plat->kb_vel_y) < 1.0f) plat->kb_vel_y = 0.0f;
+
+        bool did_pan = false;
+        if (plat->kb_vel_x != 0.0f || plat->kb_vel_y != 0.0f) {
+            pan_screen(&ui->viewports[active_view_for_ui(plat, ui)],
+                       -plat->kb_vel_x * dt_s, -plat->kb_vel_y * dt_s);
+            did_pan = true;
+        }
+        if (stick_x != 0.0f || stick_y != 0.0f) {
+            pan_screen(&ui->viewports[0], -stick_x * 900.0f * dt_s, -stick_y * 900.0f * dt_s);
+            did_pan = true;
+        }
+        if (did_pan) refresh_mouse_cursor(plat, ui, input, render, city, false);
     } else {
-        plat->last_pad_ns = 0;
+        plat->last_pan_ns = 0;
+        plat->kb_vel_x = 0.0f;
+        plat->kb_vel_y = 0.0f;
     }
     if (ui_modal_open(ui)) ui->local_cursor_active = false;
     ui->world_meta = saved_ui_meta;
@@ -1453,8 +1635,23 @@ bool sc3k_platform_present(sc3k_platform_t *plat)
     if (!plat) return false;
 #if SC3K_HAS_SDL3
     if (plat->sdl_initialized) {
-        return SDL_UpdateTexture(plat->texture, NULL, plat->framebuffer, plat->width * 4) &&
-               SDL_RenderClear(plat->renderer) &&
+        int row_bytes = plat->width * 4;
+        void *pixels;
+        int pitch;
+        if (SDL_LockTexture(plat->texture, NULL, &pixels, &pitch)) {
+            if (pitch == row_bytes) {
+                memcpy(pixels, plat->framebuffer, (size_t)row_bytes * plat->height);
+            } else {
+                uint8_t *dst = pixels;
+                const uint8_t *src = (const uint8_t *)plat->framebuffer;
+                for (int y = 0; y < plat->height; ++y)
+                    memcpy(dst + (size_t)y * pitch, src + (size_t)y * row_bytes, (size_t)row_bytes);
+            }
+            SDL_UnlockTexture(plat->texture);
+        } else if (!SDL_UpdateTexture(plat->texture, NULL, plat->framebuffer, row_bytes)) {
+            return false;
+        }
+        return SDL_RenderClear(plat->renderer) &&
                SDL_RenderTexture(plat->renderer, plat->texture, NULL, NULL) &&
                SDL_RenderPresent(plat->renderer);
     }

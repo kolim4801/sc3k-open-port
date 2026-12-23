@@ -3,6 +3,8 @@ project SC3K_Port is
    Build_Mode : Build_Mode_Type := external ("SC3K_BUILD_MODE", "Verification");
    type Arch_Type is ("x86_64", "aarch64");
    Arch : Arch_Type := external ("SC3K_ARCH", "x86_64");
+   type SDL3_Type is ("1", "0");
+   Aarch64_SDL3 : SDL3_Type := external ("SC3K_AARCH64_SDL3", "1");
    type Test_Mode_Type is ("false", "true");
    ABI_Test : Test_Mode_Type := external ("SC3K_ABI_TEST", "false");
 
@@ -23,7 +25,7 @@ project SC3K_Port is
          for Object_Dir use "obj/" & Build_Mode;
          for Exec_Dir use "bin/" & Build_Mode;
       when "aarch64" =>
-         Arch_C_Switches := ("-DSC3K_HAS_SDL3=0");
+         Arch_C_Switches := ("-DSC3K_HAS_SDL3=" & Aarch64_SDL3);
          for Target use "aarch64-linux-gnu";
          for Object_Dir use "obj/aarch64/" & Build_Mode;
          for Exec_Dir use "bin/aarch64/" & Build_Mode;
@@ -64,7 +66,12 @@ project SC3K_Port is
                when "x86_64" =>
                   for Switches ("main_client.c") use ("-fsanitize=address,undefined", "-lSDL3", "-lm", "-lpthread");
                when "aarch64" =>
-                  for Switches ("main_client.c") use ("-fsanitize=address,undefined", "-lm", "-lpthread");
+                  case Aarch64_SDL3 is
+                     when "1" =>
+                        for Switches ("main_client.c") use ("-fsanitize=address,undefined", "-lSDL3", "-lm", "-lpthread");
+                     when "0" =>
+                        for Switches ("main_client.c") use ("-fsanitize=address,undefined", "-lm", "-lpthread");
+                  end case;
             end case;
          when "Release" =>
             for Default_Switches ("C") use ("-flto", "-lm", "-lpthread");
@@ -73,7 +80,12 @@ project SC3K_Port is
                when "x86_64" =>
                   for Switches ("main_client.c") use ("-flto", "-lSDL3", "-lm", "-lpthread");
                when "aarch64" =>
-                  for Switches ("main_client.c") use ("-flto", "-lm", "-lpthread");
+                  case Aarch64_SDL3 is
+                     when "1" =>
+                        for Switches ("main_client.c") use ("-flto", "-lSDL3", "-lm", "-lpthread");
+                     when "0" =>
+                        for Switches ("main_client.c") use ("-flto", "-lm", "-lpthread");
+                  end case;
             end case;
       end case;
    end Linker;

@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.2.3
+
+- Adaptive VSync (`SDL_SetRenderVSync` with `--vsync 0|1`), `SDL_LockTexture` presentation, `SDL_SCALEMODE_NEAREST`, HiDPI pixel-exact window sizing (`SDL_GetWindowSizeInPixels` and `SDL_ConvertEventToRenderCoordinates`), and smart 120 Hz fallback frame pacing when hardware VSync is unavailable.
+- Smooth `dt`-driven held `WASD`/Arrow panning with exponential damping, non-HUD screen-edge scrolling, rotation-aware gamepad stick panning, and zoom-to-cursor mouse wheel anchoring (`sc3k_render_screen_to_world_f`).
+- Smooth bilinear camera elevation interpolation across hills and slopes (`camera_scene`), surgical chunk invalidation on single-player edits (`sc3k_render_invalidate_cmd`), and non-blocking simulation worker handoff (`pipe_try_finish` with per-tick metadata snapshot).
+- Precomputed 64×64 grass/water grain LUTs with per-tile shade tables, `O(N)` stable counting sort for sprite slices, hoisted scanline row pointers, and cached diamond minimap coordinates and pixels. `BENCH M1` `zoom=3`: `110.4` → `138.8 FPS`, `zoom=4`: `141.2` → `160.3 FPS`, `TOTAL`: `185.6 FPS`; `BENCH M6` `SPLIT_V`: `420.9 FPS`, `SPLIT_H`: `458.3 FPS` under shared host load.
+- Queue-depth audio pacing using `SDL_GetAudioStreamQueued` (targeting ~93 ms buffered) to eliminate crackles after slow frames.
+- Enabled native `aarch64` SDL3 GUI and Audio builds (`SC3K_AARCH64_SDL3=1` default in `sc3k_port.gpr`), keeping `sc3k-dedicated` zero-SDL3.
+
 ## v0.2.2
 
 - Authentic SimCity 3000 above-ground terrain colors sampled from `PALLAND.BMP` rows `0..252` instead of the underground mud half, with `min_land` and `found_land` dry-map handling.

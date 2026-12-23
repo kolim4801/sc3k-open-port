@@ -5,6 +5,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <inttypes.h>
+#include <stdatomic.h>
+
+static _Atomic uint64_t mm_revision = 0;
+void sc3k_ui_invalidate_minimap(void) { atomic_fetch_add_explicit(&mm_revision, 1u, memory_order_relaxed); }
 
 static int clamp_int(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 static int wrap(int v, int n) { v %= n; return v < 0 ? v + n : v; }
@@ -1011,17 +1015,109 @@ static void draw_sidebar(uint32_t *fb,int w,int h,const sc3k_ui_state_t *ui,hud_
     for(int i=0;i<PILL_COUNT;i++){bool active=ui->ctrl.active_drawer==i||(ui->ctrl.has_hover&&hit(hl.pills[i],ui->ctrl.hover_x,ui->ctrl.hover_y));const sc3k_sprite_t *sp=ui_sprite(ui,type,pills[i]|(active&&i!=6?5u:1u));if(sp)blit_sprite_scaled(fb,w,h,sp,0,0,sp->width,sp->height,hl.pills[i]);else{bevel_box(fb,w,h,hl.pills[i],active?0xffffe4dcu:0xfffcb2a0u,0xfffff6f4u,0xffb05244u);text_center_cell(fb,w,h,hl.pills[i],pill_labels[i],cell,0xff501c14u);}}
     int d=ui->ctrl.active_drawer;if(d>=0&&d<PILL_COUNT&&hl.drawer.w>0){bevel_box(fb,w,h,hl.drawer,0xfffcb2a0u,0xffffe4dcu,0xffb05244u);for(int j=0;j<drawers[d].count;j++){const drawer_item_t *it=&drawers[d].items[j];bool sel=(it->cmd!=0&&it->cmd==ui->ctrl.active_tool_cmd&&it->subtype==ui->ctrl.active_tool_subtype)||(it->overlay!=0&&(ui->viewports[0].overlay_mask&it->overlay))||(it->query&&ui->ctrl.query_mode);int f=sel?2:0;if(ui->ctrl.has_hover&&hit(hl.tools[j],ui->ctrl.hover_x,ui->ctrl.hover_y))f=1;const sc3k_sprite_t *sp=ui_sprite(ui,type,it->icon);if(sp)blit_sprite_scaled(fb,w,h,sp,f*36,0,36,36,hl.tools[j]);else{bevel_box(fb,w,h,hl.tools[j],sel?0xffffc8c0u:0xfffff6f4u,0xffffe4dcu,0xffb05244u);text_center_cell(fb,w,h,hl.tools[j],it->label,cell,0xff501c14u);}}}
 }
+static uint64_t minimap_sample_hash(const sc3k_city_state_t *city, int n)
+{
+    uint64_t hash = UINT64_C(14695981039346656037);
+    int tiles = n * n;
+    int samples = tiles < 64 ? tiles : 64;
+    int steps = samples > 1 ? samples - 1 : 1;
+    for (int i = 0; i < samples; ++i) {
+        int tile = i * (tiles - 1) / steps;
+        int x = tile % n, z = tile / n;
+        uint16_t building = city->building_id[z][x];
+        const uint8_t fields[] = {
+            city->zone_type[z][x], city->road_flags[z][x],
+            (uint8_t)building, (uint8_t)((unsigned)building >> 8),
+            city->utility_mask[z][x] & SC3K_UTILITY_WATER_TILE, city->terrain_height[z][x]
+        };
+        for (size_t j = 0; j < sizeof(fields); ++j) {
+            hash ^= fields[j];
+            hash *= UINT64_C(1099511628211);
+        }
+    }
+    return hash;
+}
+
+static uint32_t minimap_color(const sc3k_city_state_t *city, int x, int z)
+{
+    if (city->utility_mask[z][x] & SC3K_UTILITY_WATER_TILE) return 0xffd86820u;
+    if (city->road_flags[z][x]) return 0xff585858u;
+    switch (city->zone_type[z][x]) {
+    case 1: return 0xff38b838u;
+    case 2: return 0xffd06828u;
+    case 3: return 0xff28c8e0u;
+    default: break;
+    }
+    if (city->building_id[z][x]) return 0xffb0a898u;
+    unsigned a = city->terrain_height[z][x];
+    return 0xff000000u | ((24u + a / 3) << 16) | ((96u + a / 3) << 8) | (32u + a / 4);
+}
+
 static void draw_minimap(uint32_t *fb,int w,int h,const sc3k_city_state_t *city,const sc3k_ui_state_t *ui,hud_layout_t hl)
 {
+    enum { MM_X = 13, MM_Y = 14, MM_W = 134, MM_H = 128 };
+    static int16_t mm_tx[MM_H][MM_W], mm_tz[MM_H][MM_W];
+    static uint32_t mm_px[MM_H][MM_W];
+    static int mm_n = 0;
+    static bool mm_valid = false;
+    static const void *mm_city = NULL;
+    static uint64_t mm_tick = 0, mm_dirty[4] = {0}, mm_hash = 0;
+    static uint64_t mm_rev = 0;
+
     if (w <= 0 || h <= 0) return;
     int mx=hl.map.x,my=hl.map.y;const uint32_t ids[]={0x22f96e32u,0x22f96e33u,0x22f96e34u};const int dx[]={0,72,0},dy[]={0,0,70},sw[]={72,88,160},sh[]={70,70,94};
     for(int i=0;i<3;i++){const sc3k_sprite_t *sp=ui_sprite(ui,0x02f78c6du,ids[i]);if(sp)blit_sprite_sub(fb,w,h,sp,0,0,sw[i],sh[i],mx+dx[i],my+dy[i]);else bevel_box(fb,w,h,(sc3k_ui_rect_t){mx+dx[i],my+dy[i],sw[i],sh[i]},0xfffcb2a0u,0xffffe4dcu,0xffb05244u);}
-    if(city){int n=map_size(ui->world_meta);for(int y=my+14;y<my+142;y++)for(int x=mx+13;x<mx+147;x++){if (x < 0 || y < 0 || x >= w || y >= h) continue;int tx,tz;if(!minimap_tile(hl.map,x,y,n,&tx,&tz))continue;uint8_t z=city->zone_type[tz][tx];uint32_t col=0xff38a838u;if(city->utility_mask[tz][tx]&SC3K_UTILITY_WATER_TILE)col=0xffd86820u;else if(city->road_flags[tz][tx])col=0xff585858u;else if(z==1)col=0xff38b838u;else if(z==2)col=0xffd06828u;else if(z==3)col=0xff28c8e0u;else if(city->building_id[tz][tx])col=0xffb0a898u;else {unsigned a=city->terrain_height[tz][tx];col=0xff000000u|((24u+a/3)<<16)|((96u+a/3)<<8)|(32u+a/4);}fb[(size_t)y*w+x]=col;}}
-    text_draw_sharp(fb,w,h,mx+78,my+3,"N",0xff40d8ffu);
     int n=map_size(ui->world_meta);
+    if (n != mm_n) {
+        sc3k_ui_rect_t map = {0, 0, hl.map.w, hl.map.h};
+        for (int y = 0; y < MM_H; ++y) {
+            for (int x = 0; x < MM_W; ++x) {
+                int tx = -1, tz = -1;
+                minimap_tile(map, MM_X + x, MM_Y + y, n, &tx, &tz);
+                mm_tx[y][x] = (int16_t)tx;
+                mm_tz[y][x] = (int16_t)tz;
+            }
+        }
+        mm_n = n;
+        mm_valid = false;
+    }
+    if (city) {
+        uint64_t rev = atomic_load_explicit(&mm_revision, memory_order_relaxed);
+        uint64_t tick = ui->world_meta ? ui->world_meta->current_tick : 0;
+        uint64_t sample_hash = minimap_sample_hash(city, n);
+        if (!mm_valid || city != mm_city || tick != mm_tick || sample_hash != mm_hash || rev != mm_rev ||
+            memcmp(mm_dirty, city->chunk_dirty_bits, sizeof(mm_dirty)) != 0) {
+            for (int y = 0; y < MM_H; ++y) {
+                for (int x = 0; x < MM_W; ++x) {
+                    int tx = mm_tx[y][x], tz = mm_tz[y][x];
+                    mm_px[y][x] = tx < 0 ? 0 : minimap_color(city, tx, tz);
+                }
+            }
+            mm_city = city;
+            mm_tick = tick;
+            mm_hash = sample_hash;
+            mm_rev = rev;
+            memcpy(mm_dirty, city->chunk_dirty_bits, sizeof(mm_dirty));
+            mm_valid = true;
+        }
+        int px = mx + MM_X, py = my + MM_Y;
+        int x0 = clamp_int(-px, 0, MM_W), x1 = clamp_int(w - px, 0, MM_W);
+        int y0 = clamp_int(-py, 0, MM_H), y1 = clamp_int(h - py, 0, MM_H);
+        for (int y = y0; y < y1; ++y) {
+            uint32_t *dst_row = fb + (size_t)(py + y) * (size_t)w;
+            for (int x = x0; x < x1; ++x) {
+                uint32_t pixel = mm_px[y][x];
+                if (pixel) dst_row[px + x] = pixel;
+            }
+        }
+    } else {
+        mm_valid = false;
+        mm_city = NULL;
+    }
+    text_draw_sharp(fb,w,h,mx+78,my+3,"N",0xff40d8ffu);
     float fcx=isfinite(ui->viewports[0].cam_x)?ui->viewports[0].cam_x:(float)n*0.5f;
     float fcz=isfinite(ui->viewports[0].cam_z)?ui->viewports[0].cam_z:(float)n*0.5f;
-    int cx=clamp_int((int)fcx,0,n-1),cz=clamp_int((int)fcz,0,n-1);
+    int cx=(int)fminf(fmaxf(fcx,0.0f),(float)(n-1)),cz=(int)fminf(fmaxf(fcz,0.0f),(float)(n-1));
     int sum=cx+cz-n,rise=sum<0?56:72;
     int vx=mx+80+(cz-cx)*67/(n?n:1),vy=my+70+sum*rise/(n?n:1);
     int zoom=clamp_int((int)ui->viewports[0].zoom,0,4),r=clamp_int(16>>zoom,3,14);
