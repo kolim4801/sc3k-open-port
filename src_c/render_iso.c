@@ -39,6 +39,7 @@ struct sc3k_render_ctx {
     uint64_t chunk_terrain_hash[SC3K_GRID_CHUNKS * SC3K_GRID_CHUNKS];
     bool terrain_hashes_valid;
     float water_level;
+    float min_land;
     bool has_water;
     int map_size;
     pthread_t split_thread;
@@ -84,10 +85,10 @@ static void rotate_int(int x, int z, int rot, int n, int *rx, int *rz)
     unrotate(x, z, (4 - rot) % 4, n, rx, rz);
 }
 
-static float detect_water(const sc3k_city_state_t *city, int n, bool *has_water)
+static float detect_water(const sc3k_city_state_t *city, int n, bool *has_water, float *min_land_out)
 {
-    int shore = 255, wet = 0;
-    bool found_water = false;
+    int shore = 255, wet = 0, min_land = 255;
+    bool found_water = false, found_land = false;
     for (int z = 0; z < n; ++z) for (int x = 0; x < n; ++x) {
         int h = city->terrain_height[z][x];
         if (city->utility_mask[z][x] & SC3K_UTILITY_WATER_TILE) {
@@ -101,8 +102,15 @@ static float detect_water(const sc3k_city_state_t *city, int n, bool *has_water)
             if (z + 1 < n) neighbors |= city->utility_mask[z + 1][x];
             if (neighbors & SC3K_UTILITY_WATER_TILE) shore = h;
         }
+        if (!(city->utility_mask[z][x] & SC3K_UTILITY_WATER_TILE)) {
+            if (!found_land || h < min_land) {
+                min_land = h;
+                found_land = true;
+            }
+        }
     }
     if (has_water) *has_water = found_water;
+    if (min_land_out) *min_land_out = found_land ? (float)min_land : 70.0f;
     return shore < 255 ? (float)shore : wet + 1.0f;
 }
 
@@ -209,8 +217,57 @@ static void fill_triangle_fast(const scene_t *s, point_t a, point_t b, point_t c
         short_x += y < y1 ? upper_step : lower_step;
     }
 }
+static void fill_triangle_textured(const scene_t *s, point_t a, point_t b, point_t c, uint32_t color,
+                                   int ox, int oy, int wx, int wz, bool is_water)
+{
+    float min_x = fminf(a.x, fminf(b.x, c.x)), max_x = fmaxf(a.x, fmaxf(b.x, c.x));
+    float min_y = fminf(a.y, fminf(b.y, c.y)), max_y = fmaxf(a.y, fmaxf(b.y, c.y));
+    if (max_x <= s->clip.x0 || min_x >= s->clip.x1 ||
+        max_y <= s->clip.y0 || min_y >= s->clip.y1) return;
+    if (a.y > b.y) { point_t t = a; a = b; b = t; }
+    if (b.y > c.y) { point_t t = b; b = c; c = t; }
+    if (a.y > b.y) { point_t t = a; a = b; b = t; }
+    int y0 = (int)lrintf(a.y), y1 = (int)lrintf(b.y), y2 = (int)lrintf(c.y);
+    if (y0 == y2) return;
+    float long_step = (c.x - a.x) / (float)(y2 - y0);
+    int start = clampi(y0, s->clip.y0, s->clip.y1);
+    int end = clampi(y2, s->clip.y0, s->clip.y1);
+    float long_x = a.x + (start - y0) * long_step;
+    float upper_step = y1 > y0 ? (b.x - a.x) / (float)(y1 - y0) : 0.0f;
+    float lower_step = y2 > y1 ? (c.x - b.x) / (float)(y2 - y1) : 0.0f;
+    float short_x = start < y1 ? a.x + (start - y0) * upper_step
+                               : b.x + (start - y1) * lower_step;
+    for (int y = start; y < end; ++y) {
+        if (y == y1) short_x = b.x;
+        int xl = clampi((int)lrintf(fminf(long_x, short_x)), s->clip.x0, s->clip.x1);
+        int xr = clampi((int)lrintf(fmaxf(long_x, short_x)), s->clip.x0, s->clip.x1);
+        uint32_t *dst_row = s->dst + (size_t)y * (size_t)s->width;
+        for (int x = xl; x < xr; ++x) {
+            if (!is_water) {
+                int lx = x - ox, ly = y - oy;
+                uint32_t h1 = ((uint32_t)(lx * 73 + wx * 193) ^ (uint32_t)(ly * 151 + wz * 389)) * 2654435761u;
+                int d = (int)((h1 >> 28) & 15u) - 7;
+                int r = clampi((int)(color & 255u) + d, 0, 255);
+                int g = clampi((int)((color >> 8) & 255u) + d + (d > 0 ? 1 : 0), 0, 255);
+                int bv = clampi((int)((color >> 16) & 255u) + (d / 2), 0, 255);
+                dst_row[x] = 0xff000000u | ((uint32_t)bv << 16) | ((uint32_t)g << 8) | (uint32_t)r;
+            } else {
+                int lx = (x - ox) >> 2, ly = y - oy;
+                uint32_t h1 = ((uint32_t)(lx * 53 + wx * 97) ^ (uint32_t)(ly * 211 + wz * 173)) * 2654435761u;
+                int d = (int)((h1 >> 29) & 7u) - 3;
+                int r = clampi((int)(color & 255u) + d, 0, 255);
+                int g = clampi((int)((color >> 8) & 255u) + d, 0, 255);
+                int bv = clampi((int)((color >> 16) & 255u) + d, 0, 255);
+                dst_row[x] = 0xff000000u | ((uint32_t)bv << 16) | ((uint32_t)g << 8) | (uint32_t)r;
+            }
+        }
+        long_x += long_step;
+        short_x += y < y1 ? upper_step : lower_step;
+    }
+}
 static uint32_t mix_rgb(uint32_t a, uint32_t b, unsigned t);
 static void draw_diamond(const scene_t *s, const point_t p[4], uint32_t color);
+static void draw_line(const scene_t *s, point_t a, point_t b, uint32_t color);
 
 static void terrain(const scene_t *s, int rx, int rz)
 {
@@ -230,13 +287,21 @@ static void terrain(const scene_t *s, int rx, int rz)
     float max_y = fmaxf(fmaxf(p[0].y, p[1].y), fmaxf(p[2].y, p[3].y));
     if (max_x <= s->clip.x0 || min_x >= s->clip.x1 ||
         max_y <= s->clip.y0 || min_y >= s->clip.y1) return;
-    int row = clampi(420 + (int)((h[0] + h[1] + h[2] + h[3]) * 0.12f) + (int)((h[0] - h[2]) * 2), 360, 480);
-    int col = clampi(16 + (int)(h[1] + h[2] - h[0] - h[3]), 2, 30);
-    uint32_t color = s->ctx->land_palette ? s->ctx->land_palette[row * 32 + col] : 0xff568a59u;
+    float base_h = s->ctx->has_water ? s->ctx->water_level : s->ctx->min_land;
+    float avg_h = (h[0] + h[1] + h[2] + h[3]) * 0.25f;
+    float elev = avg_h - base_h;
+    if (elev < 0.0f) elev = 0.0f;
+    float steep = fabsf(h[0] - h[2]) + fabsf(h[1] - h[3]);
+    float lit = (h[1] + h[2]) - (h[0] + h[3]);
+    int row = clampi(242 - (int)(elev * 1.8f) - (int)(steep * 1.4f), 0, 252);
+    int col = clampi(18 + (int)(lit * 1.5f), 2, 30);
+    uint32_t color = s->ctx->land_palette ? s->ctx->land_palette[row * 32 + col] : 0xff46845cu;
     if (water) {
-        int depth = (int)h[0] - s->city->terrain_height[z][x];
-        unsigned shade = 147u - (unsigned)clampi(depth * 2, 0, 52);
-        color = 0xff000000u | ((shade + 65u) << 16) | (shade << 8) | 35u;
+        int depth = clampi((int)h[0] - s->city->terrain_height[z][x], 0, 48);
+        unsigned r = (unsigned)clampi(46 - (depth * 24) / 48, 18, 52);
+        unsigned g = (unsigned)clampi(104 - (depth * 52) / 48, 42, 114);
+        unsigned b = (unsigned)clampi(168 - (depth * 66) / 48, 92, 178);
+        color = 0xff000000u | (b << 16) | (g << 8) | r;
     }
     uint32_t zone_edge = 0;
     if (!water && s->city->building_id[z][x] == 0 && s->city->road_flags[z][x] == 0) {
@@ -245,13 +310,23 @@ static void terrain(const scene_t *s, int rx, int rz)
         if (zt == 1) { tint = 0xff44c42eu; edge = 0xd0247818u; }
         else if (zt == 2) { tint = 0xffe6742au; edge = 0xd0a04416u; }
         else if (zt == 3) { tint = 0xff24c0e8u; edge = 0xd0147c9cu; }
-        if (edge) { color = mix_rgb(color, tint, 140u); zone_edge = edge; }
+        if (edge) { color = mix_rgb(color, tint, zt == 1 ? 165u : 145u); zone_edge = edge; }
     }
     if (s->city->cadastral_status[z / 64][x / 64] == SC3K_CHUNK_DORMANT)
         color = 0xff000000u | (((color & 0x00fefefeu) >> 1) + ((color & 0x00fcfcfcu) >> 2));
-    fill_triangle_fast(s, p[0], p[1], p[2], color);
-    fill_triangle_fast(s, p[0], p[2], p[3], color);
+    if (s->zoom >= 2 && !zone_edge) {
+        int ox = (int)lrintf(p[0].x), oy = (int)lrintf(p[0].y);
+        fill_triangle_textured(s, p[0], p[1], p[2], color, ox, oy, x, z, water);
+        fill_triangle_textured(s, p[0], p[2], p[3], color, ox, oy, x, z, water);
+    } else {
+        fill_triangle_fast(s, p[0], p[1], p[2], color);
+        fill_triangle_fast(s, p[0], p[2], p[3], color);
+    }
     if (zone_edge && s->zoom >= 1) draw_diamond(s, p, zone_edge);
+    else if (!water && s->zoom >= 2 && s->city->building_id[z][x] == 0 && s->city->road_flags[z][x] == 0) {
+        draw_line(s, p[0], p[1], 0x2c142814u);
+        draw_line(s, p[0], p[3], 0x2c142814u);
+    }
 }
 static bool add_slice(const scene_t *s, slice_t slice)
 {
@@ -990,7 +1065,7 @@ bool sc3k_render_screen_to_tile(const sc3k_render_ctx_t *ctx, const sc3k_city_st
         has_water = ctx->has_water;
         water_level = ctx->water_level;
     } else {
-        water_level = detect_water(city, n, &has_water);
+        water_level = detect_water(city, n, &has_water, NULL);
     }
     scene_t s = camera_scene(city, &ui->viewports[view], clip, n, water_level);
     if (screen_x < s.clip.x0 || screen_x >= s.clip.x1 || screen_y < s.clip.y0 || screen_y >= s.clip.y1)
@@ -1114,11 +1189,13 @@ bool sc3k_render_frame(sc3k_render_ctx_t *ctx, const sc3k_city_state_t *city, co
     if (!ctx->water_valid || ctx->map_size != n || ctx->last_seed != seed) {
         bool same_world = ctx->map_size == n && ctx->last_seed == seed;
         bool new_has_water = false;
-        float new_water_level = detect_water(city, n, &new_has_water);
-        if (!same_world || new_has_water != ctx->has_water || new_water_level != ctx->water_level)
+        float new_min_land = 70.0f;
+        float new_water_level = detect_water(city, n, &new_has_water, &new_min_land);
+        if (!same_world || new_has_water != ctx->has_water || new_water_level != ctx->water_level || new_min_land != ctx->min_land)
             sc3k_render_invalidate_all(ctx);
         ctx->has_water = new_has_water;
         ctx->water_level = new_water_level;
+        ctx->min_land = new_min_land;
         ctx->last_seed = seed;
         ctx->map_size = n;
         ctx->water_valid = true;

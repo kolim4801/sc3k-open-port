@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.2.2
+
+- Authentic SimCity 3000 above-ground terrain colors sampled from `PALLAND.BMP` rows `0..252` instead of the underground mud half, with `min_land` and `found_land` dry-map handling.
+- Tile-anchored deterministic grass grain texture, subtle river ripple shimmer, deep-blue SC3K river water, and subtle dark-green isometric tile gridlines (`src_c/render_iso.c`).
+- Boosted Residential unbuilt zone emerald tint blend (`165u`) for clear contrast over lush green meadow grass, with zero simulation or determinism hash impact.
+
 ## v0.2.1
 
 - Authentic SimCity 3000 unbuilt zone ground tinting and isometric gridlines for Residential, Commercial, and Industrial zones (`zone_type` 1/2/3 in `src_c/render_iso.c`).
