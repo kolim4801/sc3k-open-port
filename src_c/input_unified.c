@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #if defined(SC3K_HAS_SDL3) && SC3K_HAS_SDL3
 /* Weak reference keeps the dedicated executable independent of SDL. */
@@ -90,7 +91,13 @@ static void start_anchor(sc3k_input_state_t *in)
 
 static bool commit(sc3k_input_state_t *in, sc3k_tool_command_t *out)
 {
-    if (!out || !in->map_size) return false;
+    uint16_t limit = in->map_size < SC3K_MAX_SIZE ? in->map_size : SC3K_MAX_SIZE;
+    if (in->anchor_start_x >= limit || in->anchor_start_y >= limit ||
+        in->anchor_end_x >= limit || in->anchor_end_y >= limit) {
+        in->dragging = false; in->touch_has_anchors = false;
+        return false;
+    }
+    if (!out) return false;
     memset(out, 0, sizeof(*out));
     out->start_x = in->anchor_start_x; out->start_y = in->anchor_start_y;
     out->end_x = in->anchor_end_x; out->end_y = in->anchor_end_y;
@@ -121,17 +128,24 @@ bool sc3k_input_feed_event(sc3k_input_state_t *in, const sc3k_input_event_t *ev,
     else if (ev->kind <= SC3K_EV_GAMEPAD_CONFIRM) { device = SC3K_INPUT_GAMEPAD; glyph = SC3K_GLYPH_GAMEPAD_XBOX; }
     else if (ev->kind <= SC3K_EV_HANDHELD_PADDLE) { device = SC3K_INPUT_HANDHELD; glyph = SC3K_GLYPH_STEAM_DECK; }
     else { device = SC3K_INPUT_TOUCH; glyph = SC3K_GLYPH_TOUCH; }
+    /* active_device owns the anchors for as long as dragging is set. */
+    sc3k_input_device_t drag_source = in->active_device;
+    if (in->dragging && device != drag_source) return false;
     if (in->active_device != device) ++in->device_swap_count;
     in->active_device = device; in->glyph_set = glyph;
-    if (!in->map_size) return false;
+    if (!in->map_size && !in->dragging) return false;
     switch (ev->kind) {
     case SC3K_EV_MOUSE_MOVE: case SC3K_EV_MOUSE_DOWN: case SC3K_EV_MOUSE_UP:
     case SC3K_EV_MOUSE_PIPETTE: case SC3K_EV_TOUCH_DOWN: case SC3K_EV_TOUCH_DRAG:
+        if (ev->kind == SC3K_EV_MOUSE_PIPETTE &&
+            (ev->a < 0 || ev->b < 0 || ev->a >= in->map_size || ev->b >= in->map_size ||
+             ev->a >= SC3K_MAX_SIZE || ev->b >= SC3K_MAX_SIZE)) break;
         in->cursor_x = clamp_coord(ev->a, in->map_size);
         in->cursor_y = clamp_coord(ev->b, in->map_size);
         if (ev->kind == SC3K_EV_MOUSE_PIPETTE) { (void)sc3k_input_pipette(in, city, in->cursor_x, in->cursor_y); break; }
         if (ev->kind == SC3K_EV_MOUSE_DOWN || ev->kind == SC3K_EV_TOUCH_DOWN) {
-            start_anchor(in); if (ev->kind == SC3K_EV_TOUCH_DOWN) in->touch_has_anchors = true;
+            in->touch_has_anchors = ev->kind == SC3K_EV_TOUCH_DOWN;
+            start_anchor(in);
         } else if (in->dragging) {
             end_anchor(in);
             if (ev->kind == SC3K_EV_MOUSE_UP) return commit(in, out_cmd);
@@ -167,7 +181,7 @@ bool sc3k_input_feed_event(sc3k_input_state_t *in, const sc3k_input_event_t *ev,
         if (in->dragging) end_anchor(in);
         break;
     case SC3K_EV_TOUCH_CONFIRM_BUTTON:
-        if (in->touch_has_anchors) return commit(in, out_cmd);
+        if (in->dragging && in->touch_has_anchors) return commit(in, out_cmd);
         break;
     }
     return false;
@@ -181,12 +195,31 @@ static bool bp_valid(const char *path, uint8_t slot, uint16_t w, uint16_t h,
            zones && roads && utils && buildings;
 }
 
+enum { BP_TMP_PATH_CAP = 4096 };
+
+static FILE *bp_open_tmp(const char *path, char tmp[BP_TMP_PATH_CAP], const char *mode)
+{
+    int len = snprintf(tmp, BP_TMP_PATH_CAP, "%s.tmp.%ld", path, (long)getpid());
+    if (len < 0 || len >= BP_TMP_PATH_CAP) return NULL;
+    return fopen(tmp, mode);
+}
+
+static bool bp_finish_save(FILE *f, const char *tmp, const char *path, bool ok)
+{
+    if (fflush(f) != 0 || ferror(f)) ok = false;
+    if (fclose(f) != 0) ok = false;
+    if (ok && rename(tmp, path) == 0) return true;
+    remove(tmp);
+    return false;
+}
+
 bool sc3k_blueprint_save_bin(const char *path, uint8_t slot, uint16_t w, uint16_t h,
                              const uint8_t *zones, const uint8_t *roads,
                              const uint8_t *utils, const uint16_t *buildings)
 {
     if (!bp_valid(path, slot, w, h, zones, roads, utils, buildings)) return false;
-    FILE *f = fopen(path, "wb");
+    char tmp[BP_TMP_PATH_CAP];
+    FILE *f = bp_open_tmp(path, tmp, "wbx");
     if (!f) return false;
     unsigned char header[8] = {'S','C','3','B',(unsigned char)w,0,(unsigned char)h,0};
     size_t n = (size_t)w * h;
@@ -197,8 +230,7 @@ bool sc3k_blueprint_save_bin(const char *path, uint8_t slot, uint16_t w, uint16_
         unsigned char b[2] = {(unsigned char)buildings[i], (unsigned char)(buildings[i] >> 8)};
         ok = fwrite(b, 1, 2, f) == 2;
     }
-    if (fclose(f) != 0) ok = false;
-    return ok;
+    return bp_finish_save(f, tmp, path, ok);
 }
 
 bool sc3k_blueprint_load_bin(const char *path, uint8_t slot)
@@ -239,14 +271,14 @@ bool sc3k_blueprint_save_toml(const char *path, uint8_t slot, uint16_t w, uint16
                               const uint8_t *utils, const uint16_t *buildings)
 {
     if (!bp_valid(path, slot, w, h, zones, roads, utils, buildings)) return false;
-    FILE *f = fopen(path, "w");
+    char tmp[BP_TMP_PATH_CAP];
+    FILE *f = bp_open_tmp(path, tmp, "wx");
     if (!f) return false;
     size_t n = (size_t)w * h;
     bool ok = fprintf(f, "width = %u\nheight = %u\n", (unsigned)w, (unsigned)h) >= 0 &&
               write_array(f, "zones", zones, NULL, n) && write_array(f, "roads", roads, NULL, n) &&
               write_array(f, "utils", utils, NULL, n) && write_array(f, "buildings", NULL, buildings, n);
-    if (fclose(f) != 0) ok = false;
-    return ok;
+    return bp_finish_save(f, tmp, path, ok);
 }
 
 static char *skip_space(char *p)

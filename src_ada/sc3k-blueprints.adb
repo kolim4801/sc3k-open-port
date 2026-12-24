@@ -184,7 +184,7 @@ package body SC3K.Blueprints is
                   elsif (Road and 1) /= 0 then Total := Total + 10;
                   end if;
                   if (Road and 16#20#) /= 0 then Total := Total + 20; end if;
-                  if (Road and 8) /= 0 then Total := Total + 40; end if;
+                  if (Road and 24) /= 0 then Total := Total + 40; end if;
                   if (Util and 1) /= 0 then Total := Total + 5; end if;
                   if (Util and 4) /= 0 then Total := Total + 5; end if;
                   if B.Zones (SY, SX) /= 0 then Total := Total + 20; end if;
@@ -218,7 +218,9 @@ package body SC3K.Blueprints is
                         else Encode_Ghost_Zone (B.Zones (SY, SX)));
                   else
                      State.Zone_Type (TY, TX) := B.Zones (SY, SX);
-                     State.Road_Flags (TY, TX) := Road;
+                     State.Road_Flags (TY, TX) := Road and 16#DF#;
+                     State.Wealth_Tier (TY, TX) := 0;
+                     State.Ghost_Blueprint (TY, TX) := 0;
                      State.Utility_Mask (TY, TX) := (State.Utility_Mask (TY, TX) and not Byte_Val'(16#2D#)) or (B.Utils (SY, SX) and 16#2D#);
                      if State.Building_ID (TY, TX) /= B.Buildings (SY, SX) then
                         SC3K.Civic.Unregister_Station (TX, TY);

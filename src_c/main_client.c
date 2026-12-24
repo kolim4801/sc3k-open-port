@@ -33,6 +33,7 @@ enum { BACKLOG_CMD = 1, BACKLOG_TRANSIT, BACKLOG_TRADE };
 typedef struct {
     uint8_t kind;
     uint8_t slot;
+    bool track_trade;
     union {
         sc3k_tool_command_t cmd;
         sc3k_transit_line_t transit;
@@ -115,7 +116,7 @@ static void net_backlog_drain(net_backlog_t *q, sc3k_net_ctx_t *net,
                 --backlog_transit_count[it->slot];
             if (backlog_transit_count[it->slot] == 0)
                 pending_transit_seq[it->slot] = sc3k_net_queued_seq(net);
-        } else if (it->kind == BACKLOG_TRADE) {
+        } else if (it->kind == BACKLOG_TRADE && it->track_trade) {
             pending_trade_t *pt = pending_trade_find(pending_trades, it->trade.contract_id, false);
             if (pt) {
                 if (pt->backlog_count > 0)
@@ -155,7 +156,7 @@ static void sync_city_render_cache(sc3k_render_ctx_t *render, const sc3k_world_m
 static bool flush_pending_net_edits(sc3k_net_ctx_t *net, const char *connect_spec,
                                     net_backlog_t *net_backlog, sc3k_render_ctx_t *render,
                                     sc3k_city_state_t **front, sc3k_city_state_t **back,
-                                    sc3k_world_meta_t *world_meta,
+                                    sc3k_world_meta_t *committed_meta,
                                     uint8_t last_cadastral_status[SC3K_GRID_CHUNKS][SC3K_GRID_CHUNKS],
                                     uint64_t pending_transit_seq[SC3K_MAX_TRANSIT_LINES],
                                     uint32_t backlog_transit_count[SC3K_MAX_TRANSIT_LINES],
@@ -180,9 +181,9 @@ static bool flush_pending_net_edits(sc3k_net_ctx_t *net, const char *connect_spe
     bool disconnected = false;
     while (net_has_pending_edits(net_backlog, net)) {
         net_backlog_drain(net_backlog, net, pending_transit_seq, backlog_transit_count, pending_trades);
-        if (sc3k_net_step_buffers(net, front, back, world_meta)) {
+        if (sc3k_net_step_buffers(net, front, back, committed_meta)) {
             stepped = true;
-            sync_city_render_cache(render, world_meta, *front, *back, last_cadastral_status);
+            sync_city_render_cache(render, committed_meta, *front, *back, last_cadastral_status);
             net_backlog_drain(net_backlog, net, pending_transit_seq, backlog_transit_count, pending_trades);
         }
         report_rejected_net_edits(net, last_rejected_count);
@@ -211,12 +212,12 @@ static bool flush_pending_net_edits(sc3k_net_ctx_t *net, const char *connect_spe
     return stepped;
 }
 
-static void sync_net_ui_contracts(sc3k_world_meta_t *net_ui_meta,
-                                  const sc3k_world_meta_t *world_meta,
+static void sync_net_ui_contracts(sc3k_world_meta_t *ui_meta,
+                                  const sc3k_world_meta_t *committed_meta,
                                   uint64_t committed_seq,
                                   pending_trade_t pending_trades[SC3K_MAX_CONTRACTS])
 {
-    memcpy(net_ui_meta->contracts, world_meta->contracts, sizeof(net_ui_meta->contracts));
+    memcpy(ui_meta->contracts, committed_meta->contracts, sizeof(ui_meta->contracts));
     bool handled[SC3K_MAX_CONTRACTS] = {false};
     size_t unmatched[SC3K_MAX_CONTRACTS];
     size_t unmatched_count = 0;
@@ -229,16 +230,16 @@ static void sync_net_ui_contracts(sc3k_world_meta_t *net_ui_meta,
         }
         if (pending_trades[k].deal.max_units_per_month == 0) {
             for (size_t j = 0; j < SC3K_MAX_CONTRACTS; ++j)
-                if (net_ui_meta->contracts[j].contract_id == pending_trades[k].contract_id)
-                    net_ui_meta->contracts[j] = (sc3k_trade_contract_t){0};
+                if (ui_meta->contracts[j].contract_id == pending_trades[k].contract_id)
+                    ui_meta->contracts[j] = (sc3k_trade_contract_t){0};
         }
     }
     for (size_t k = 0; k < SC3K_MAX_CONTRACTS; ++k) {
         if (!pending_trades[k].contract_id || !pending_trades[k].deal.max_units_per_month)
             continue;
         for (size_t j = 0; j < SC3K_MAX_CONTRACTS; ++j) {
-            if (net_ui_meta->contracts[j].contract_id == pending_trades[k].contract_id) {
-                net_ui_meta->contracts[j] = pending_trades[k].deal;
+            if (ui_meta->contracts[j].contract_id == pending_trades[k].contract_id) {
+                ui_meta->contracts[j] = pending_trades[k].deal;
                 handled[k] = true;
             }
         }
@@ -255,32 +256,32 @@ static void sync_net_ui_contracts(sc3k_world_meta_t *net_ui_meta,
     }
     for (size_t i = 0; i < unmatched_count; ++i) {
         for (size_t j = 0; j < SC3K_MAX_CONTRACTS; ++j) {
-            if (!net_ui_meta->contracts[j].contract_id) {
-                net_ui_meta->contracts[j] = pending_trades[unmatched[i]].deal;
+            if (!ui_meta->contracts[j].contract_id) {
+                ui_meta->contracts[j] = pending_trades[unmatched[i]].deal;
                 break;
             }
         }
     }
 }
 
-static void sync_net_ui_meta(sc3k_world_meta_t *net_ui_meta,
-                             const sc3k_world_meta_t *world_meta,
+static void sync_net_ui_meta(sc3k_world_meta_t *ui_meta,
+                             const sc3k_world_meta_t *committed_meta,
                              uint64_t committed_seq,
                              uint64_t pending_transit_seq[SC3K_MAX_TRANSIT_LINES],
                              pending_trade_t pending_trades[SC3K_MAX_CONTRACTS])
 {
     sc3k_transit_line_t saved_transit[SC3K_MAX_TRANSIT_LINES];
-    memcpy(saved_transit, net_ui_meta->transit_lines, sizeof(saved_transit));
-    *net_ui_meta = *world_meta;
+    memcpy(saved_transit, ui_meta->transit_lines, sizeof(saved_transit));
+    *ui_meta = *committed_meta;
     for (size_t k = 0; k < SC3K_MAX_TRANSIT_LINES; ++k) {
         if (!pending_transit_seq[k])
             continue;
         if (committed_seq >= pending_transit_seq[k])
             pending_transit_seq[k] = 0;
         else
-            net_ui_meta->transit_lines[k] = saved_transit[k];
+            ui_meta->transit_lines[k] = saved_transit[k];
     }
-    sync_net_ui_contracts(net_ui_meta, world_meta, committed_seq, pending_trades);
+    sync_net_ui_contracts(ui_meta, committed_meta, committed_seq, pending_trades);
 }
 
 static bool cursor_equal(const sc3k_remote_cursor_t *a, const sc3k_remote_cursor_t *b)
@@ -445,7 +446,7 @@ static bool pipe_try_finish(sim_pipe_t *pipe)
 }
 
 static void finish_sim_step(const sim_pipe_t *pipe, sc3k_city_state_t **front,
-                            sc3k_city_state_t **back, sc3k_world_meta_t *render_meta,
+                            sc3k_city_state_t **back, sc3k_world_meta_t *frame_meta,
                             sc3k_render_ctx_t *render,
                             uint8_t last_cadastral_status[SC3K_GRID_CHUNKS][SC3K_GRID_CHUNKS],
                             bool headless, sc3k_platform_t *plat,
@@ -456,7 +457,7 @@ static void finish_sim_step(const sim_pipe_t *pipe, sc3k_city_state_t **front,
     *back = prev;
     world_meta = pipe->meta;
     sync_city_render_cache(render, &world_meta, *front, *back, last_cadastral_status);
-    *render_meta = world_meta;
+    *frame_meta = world_meta;
     if (!headless) {
         input->map_size = world_meta.active_map_size;
         sc3k_platform_refresh_cursor(plat, ui, input, render, *front);
@@ -674,6 +675,10 @@ invalid:
         fprintf(stderr, "--sim-ticks can only be used with --headless\n");
         return 1;
     }
+    if (bench_m6 && city_path) {
+        fprintf(stderr, "--bench-m6 cannot be used with --load-city\n");
+        return 1;
+    }
 
     adainit();
     sc3k_parallel_set_workers(workers ? workers : sc3k_parallel_recommended_workers());
@@ -699,7 +704,7 @@ invalid:
         sc3k_audio_mixer_init(&mixer);
         sc3k_audio_mixer_set_music(&mixer, music, 1.0f);
     }
-    if (!bench_m6 && city_path && city_path[0] != '/' && access(city_path, F_OK) != 0) {
+    if (city_path && city_path[0] != '/' && access(city_path, F_OK) != 0) {
         size_t length = strlen(data_dir) + strlen(city_path) + 2;
         resolved_path = malloc(length);
         if (!resolved_path) { fprintf(stderr, "Out of memory\n"); goto cleanup; }
@@ -709,7 +714,7 @@ invalid:
     assets = sc3k_assets_open(data_dir);
     if (!assets) { fprintf(stderr, "Could not open assets in %s\n", data_dir); goto cleanup; }
     if ((gate || bench) && !city_path) { fprintf(stderr, "A city is required for M1 gate and benchmark\n"); goto cleanup; }
-    if (!bench_m6 && city_path && !sc3k_load_sc3_city_info(city_path, &state_a, &world_meta, &city_info)) {
+    if (city_path && !sc3k_load_sc3_city_info(city_path, &state_a, &world_meta, &city_info)) {
         fprintf(stderr, "Could not load city: %s\n", city_path);
         goto cleanup;
     }
@@ -1093,31 +1098,28 @@ invalid:
                                     }
                                 }
                             } else if (edits[k].kind == SC3K_POLL_EDIT_TRADE) {
-                                pending_trade_t *pt = pending_trade_find(pending_trades, edits[k].trade.contract_id, true);
-                                if (!pt) {
-                                    fprintf(stderr, "Could not queue network trade edit\n");
-                                    net_edit_failed = true;
-                                    sync_net_ui_contracts(&net_ui_meta, &world_meta, sc3k_net_committed_seq(net), pending_trades);
-                                    continue;
-                                }
-                                if (net_backlog.count == 0 && sc3k_net_queue_trade(net, &edits[k].trade)) {
-                                    pt->contract_id = edits[k].trade.contract_id;
-                                    pt->pending_seq = sc3k_net_queued_seq(net);
-                                    pt->deal = edits[k].trade;
-                                    pt->edit_order = ++next_trade_edit_order;
-                                } else {
-                                    net_backlog_item_t item = { .kind = BACKLOG_TRADE, .trade = edits[k].trade };
-                                    if (net_backlog_push(&net_backlog, &item)) {
-                                        pt->contract_id = edits[k].trade.contract_id;
-                                        ++pt->backlog_count;
-                                        pt->pending_seq = UINT64_MAX;
-                                        pt->deal = edits[k].trade;
-                                        pt->edit_order = ++next_trade_edit_order;
-                                    } else {
+                                const sc3k_trade_contract_t *trade = &edits[k].trade;
+                                pending_trade_t *pt = pending_trade_find(pending_trades, trade->contract_id, true);
+                                bool queued = net_backlog.count == 0 && sc3k_net_queue_trade(net, trade);
+                                if (!queued) {
+                                    net_backlog_item_t item = {
+                                        .kind = BACKLOG_TRADE, .track_trade = pt != NULL, .trade = *trade
+                                    };
+                                    if (!net_backlog_push(&net_backlog, &item)) {
                                         sync_net_ui_contracts(&net_ui_meta, &world_meta, sc3k_net_committed_seq(net), pending_trades);
                                         fprintf(stderr, "Could not queue network trade edit\n");
                                         net_edit_failed = true;
+                                        continue;
                                     }
+                                }
+                                if (pt) {
+                                    if (trade->max_units_per_month && !pt->deal.max_units_per_month)
+                                        pt->edit_order = ++next_trade_edit_order;
+                                    if (!queued)
+                                        ++pt->backlog_count;
+                                    pt->contract_id = trade->contract_id;
+                                    pt->pending_seq = queued ? sc3k_net_queued_seq(net) : UINT64_MAX;
+                                    pt->deal = *trade;
                                 }
                             }
                         }
@@ -1311,12 +1313,25 @@ invalid:
         }
         if (!headless && net)
             report_rejected_net_edits(net, &last_rejected_count);
+        if (!headless && net &&
+            (net_has_pending_edits(&net_backlog, net) ||
+             sc3k_net_rejected_count(net) > 0 || net_edit_failed))
+            goto cleanup;
         if (prefix) {
+            if (pipe.busy) {
+                pipe_wait(&pipe);
+                finish_sim_step(&pipe, &front, &back, &render_meta, render,
+                                last_cadastral_status, headless, plat, &ui, &input);
+                frame_dirty = true;
+            }
             pixels = sc3k_platform_framebuffer(plat, &fb_width, &fb_height);
             if (!pixels || fb_width <= 0 || fb_height <= 0)
                 goto cleanup;
-            if (frame_dirty || flush_stepped || pixels != rendered_pixels || fb_width != rendered_w || fb_height != rendered_h ||
-                front != rendered_front || render_meta.current_tick != rendered_tick) {
+            ui.world_meta = &render_meta;
+            bool need_render = frame_dirty || flush_stepped || pixels != rendered_pixels ||
+                fb_width != rendered_w || fb_height != rendered_h || front != rendered_front ||
+                render_meta.current_tick != rendered_tick;
+            if (need_render) {
                 sc3k_ui_update_ticker(&ui, front, ui.world_meta, 0);
                 if (pixels != rendered_pixels || fb_width != rendered_w || fb_height != rendered_h)
                     sc3k_render_resize(render, pixels, fb_width, fb_height);
@@ -1328,10 +1343,6 @@ invalid:
             if (!screenshot(prefix, ".bmp", pixels, fb_width, fb_height))
                 goto cleanup;
         }
-        if (!headless && net &&
-            (net_has_pending_edits(&net_backlog, net) ||
-             sc3k_net_rejected_count(net) > 0 || net_edit_failed))
-            goto cleanup;
     }
     result = 0;
 cleanup:

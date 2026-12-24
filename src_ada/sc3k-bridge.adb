@@ -1,5 +1,6 @@
 with System; use System;
 with System.Address_To_Access_Conversions;
+with System.Atomic_Operations.Exchange;
 with System.Storage_Elements;
 with SC3K.Cadastral;
 with SC3K.Civic;
@@ -16,7 +17,60 @@ with SC3K.Transit;
 package body SC3K.Bridge is
    use type System.Storage_Elements.Storage_Offset;
 
-   Cached_Meta : World_Meta;
+   subtype Meta_Slot_Index is Natural range 0 .. 1;
+   Cached_Meta : array (Meta_Slot_Index) of World_Meta :=
+     (others => (Active_Map_Size => 0, others => <>));
+   Active_Meta_Slot : Meta_Slot_Index := 0 with Atomic;
+   type Meta_Lock is new Unsigned_32 with Atomic;
+   Meta_Locks : array (Meta_Slot_Index) of aliased Meta_Lock := (others => 0);
+   package Meta_Exchange is new System.Atomic_Operations.Exchange (Meta_Lock);
+   procedure Cpu_Relax
+     with Import, Convention => C, External_Name => "sc3k_cpu_relax_c";
+   procedure Memory_Barrier
+     with Import, Convention => Intrinsic, External_Name => "__sync_synchronize";
+
+   function Lock_Meta_Slot (For_Write : Boolean) return Meta_Slot_Index is
+      Current, Slot : Meta_Slot_Index;
+   begin
+      --  Pin the selected slot while copying. Recheck after locking in case
+      --  a publish changed which slot is active.
+      loop
+         Current := Active_Meta_Slot;
+         Slot := (if For_Write then 1 - Current else Current);
+         if Meta_Exchange.Atomic_Exchange (Meta_Locks (Slot), 1) = 0 then
+            if Current = Active_Meta_Slot then
+               return Slot;
+            end if;
+            Meta_Locks (Slot) := 0;
+         end if;
+         Cpu_Relax;
+      end loop;
+   end Lock_Meta_Slot;
+
+   procedure Publish_Meta (Meta : World_Meta) is
+      Slot : constant Meta_Slot_Index := Lock_Meta_Slot (For_Write => True);
+   begin
+      Cached_Meta (Slot) := Meta;
+      Memory_Barrier;
+      Active_Meta_Slot := Slot;
+      Meta_Locks (Slot) := 0;
+   exception
+      when others =>
+         Meta_Locks (Slot) := 0;
+         raise;
+   end Publish_Meta;
+
+   procedure Read_Meta (Meta : out World_Meta) is
+      Slot : constant Meta_Slot_Index := Lock_Meta_Slot (For_Write => False);
+   begin
+      Meta := Cached_Meta (Slot);
+      Meta_Locks (Slot) := 0;
+   exception
+      when others =>
+         Meta_Locks (Slot) := 0;
+         raise;
+   end Read_Meta;
+
    package Route_Pointers is new System.Address_To_Access_Conversions (Route_Segment);
    Route_Stride : constant System.Storage_Elements.Storage_Offset :=
      Route_Segment'Object_Size / Storage_Unit;
@@ -38,6 +92,11 @@ package body SC3K.Bridge is
    Master_Static_Gen : Chunk_Gen_Array := (others => 0);
    Master_Growth_Gen : Chunk_Gen_Array := (others => 0);
    Master_Util_Gen   : Unsigned_64 := 0;
+
+   procedure Invalidate_Buffer_Sync is
+   begin
+      Master_Epoch := Master_Epoch + 1;
+   end Invalidate_Buffer_Sync;
 
    function Find_Slot (A : Address; Keep : Address := Null_Address)
       return Natural
@@ -245,8 +304,8 @@ package body SC3K.Bridge is
       SC3K.History.Reset_All;
       SC3K.Civic.Reset_All;
       SC3K.Traffic.Reset_Cache;
-      Cached_Meta := Meta.all;
-      Master_Epoch := Master_Epoch + 1;
+      Publish_Meta (Meta.all);
+      Invalidate_Buffer_Sync;
       Master_Static_Gen := (others => 1);
       Master_Growth_Gen := (others => 1);
       Master_Util_Gen := Master_Util_Gen + 1;
@@ -344,28 +403,7 @@ package body SC3K.Bridge is
          if Month_Rollover then
             Meta.Current_Month_Index := Meta.Current_Month_Index + 1;
          end if;
-         if Was_Net_Dirty or else Meta.Current_Tick <= 2
-           or else Meta.Current_Tick mod 30 = 0 or else Month_Rollover
-         then
-            Cached_Meta := Meta.all;
-         else
-            Cached_Meta.Current_Tick := Meta.Current_Tick;
-            Cached_Meta.Current_Month_Index := Meta.Current_Month_Index;
-            Cached_Meta.Active_Map_Size := Meta.Active_Map_Size;
-            Cached_Meta.Ruleset := Meta.Ruleset;
-            Cached_Meta.Active_Player_Count := Meta.Active_Player_Count;
-            Cached_Meta.Network_Graph_Dirty := Meta.Network_Graph_Dirty;
-            for P in Meta.Players'Range loop
-               Cached_Meta.Players (P).Treasury_Simoleons := Meta.Players (P).Treasury_Simoleons;
-            end loop;
-            for L in Meta.Transit_Lines'Range loop
-               if Meta.Transit_Lines (L).Stop_Count > 0
-                 or else Cached_Meta.Transit_Lines (L).Stop_Count > 0
-               then
-                  Cached_Meta.Transit_Lines (L) := Meta.Transit_Lines (L);
-               end if;
-            end loop;
-         end if;
+         Publish_Meta (Meta.all);
       end;
    end Sim_Step_Tick;
 
@@ -384,9 +422,49 @@ package body SC3K.Bridge is
             Bump_Command (State.all'Address, State.Chunk_Dirty_Bits,
                           May_Change_Utility => Cmd.Cmd_Kind in 1 | 4 | 5 | 6 | 7 | 8);
          end if;
+         if Cmd.Cmd_Kind = 9 then
+            Publish_Meta (Meta.all);
+         end if;
       end if;
       return Result;
    end Sim_Apply_Command;
+
+   procedure Embed_Classic_To_1024_C
+     (State : access City_State; Meta : access World_Meta; Orig_Size : Word_Val) is
+      Offset : Natural;
+   begin
+      if State = null or else Meta = null then
+         return;
+      end if;
+      if Orig_Size not in 1 .. Max_Size then
+         return;
+      end if;
+      Offset := (Max_Size - Natural (Orig_Size)) / 2;
+      SC3K.Cadastral.Embed_Classic_To_1024 (State.all, Meta.all, Orig_Size);
+      SC3K.Civic.Shift_All (Offset);
+      for L of Meta.Transit_Lines loop
+         if L.Stop_Count > 0 then
+            if Offset >= Max_Size or else
+              (for some S in 0 .. Natural (L.Stop_Count) - 1 =>
+                 Natural (L.Stop_X (S)) >= Max_Size - Offset or else
+                 Natural (L.Stop_Y (S)) >= Max_Size - Offset)
+            then
+               L.Stop_Count := 0;
+               L.Stop_X := (others => 0);
+               L.Stop_Y := (others => 0);
+            else
+               for S in 0 .. Natural (L.Stop_Count) - 1 loop
+                  L.Stop_X (S) := L.Stop_X (S) + Word_Val (Offset);
+                  L.Stop_Y (S) := L.Stop_Y (S) + Word_Val (Offset);
+               end loop;
+            end if;
+         end if;
+      end loop;
+      SC3K.History.Reset_All;
+      SC3K.Traffic.Reset_Cache;
+      Invalidate_Buffer_Sync;
+      Publish_Meta (Meta.all);
+   end Embed_Classic_To_1024_C;
 
    function Cadastral_Quote_Price
      (State : access constant City_State; Player_Slot, CY, CX : Byte_Val)
@@ -431,7 +509,7 @@ package body SC3K.Bridge is
       Ok : constant Boolean := SC3K.Trade.Upsert_Contract (Meta.all, State.all, Deal.all);
    begin
       if Ok then
-         Cached_Meta := Meta.all;
+         Publish_Meta (Meta.all);
       end if;
       return C_bool (Ok);
    end Trade_Upsert_Contract;
@@ -443,7 +521,7 @@ package body SC3K.Bridge is
       Ok : constant Boolean := SC3K.Transit.Upsert_Line (Meta.all, Line_ID, Line.all);
    begin
       if Ok then
-         Cached_Meta := Meta.all;
+         Publish_Meta (Meta.all);
       end if;
       return C_bool (Ok);
    end Transit_Upsert_Line;
@@ -452,13 +530,15 @@ package body SC3K.Bridge is
      (State : access constant City_State; X, Y : Word_Val;
       Out_Buf : access Route_Segment; Max_Segments : size_t) return size_t
    is
+      Meta : World_Meta;
       T_Count : size_t;
    begin
-      if Out_Buf = null or else Max_Segments = 0 then
+      if State = null or else Out_Buf = null or else Max_Segments = 0 then
          return 0;
       end if;
+      Read_Meta (Meta);
       T_Count := SC3K.Transit.Query_Tile_Routes
-        (State.all, Cached_Meta, X, Y, Out_Buf, Max_Segments);
+        (State.all, Meta, X, Y, Out_Buf, Max_Segments);
       if T_Count < Max_Segments then
          declare
             Out_Addr : constant Address := Out_Buf.all'Address +
@@ -466,7 +546,7 @@ package body SC3K.Bridge is
             Rem_Buf : constant Route_Pointers.Object_Pointer :=
               Route_Pointers.To_Pointer (Out_Addr);
             R_Count : constant size_t := SC3K.Traffic.Query_Tile_Routes
-              (State.all, Cached_Meta, X, Y, Rem_Buf, Max_Segments - T_Count);
+              (State.all, Meta, X, Y, Rem_Buf, Max_Segments - T_Count);
          begin
             return T_Count + R_Count;
          end;

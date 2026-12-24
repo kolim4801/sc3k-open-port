@@ -37,10 +37,15 @@ sc3k_xa_stream_t *sc3k_xa_stream_open_mem(const uint8_t *data, size_t len, bool 
         (channels != 1 && channels != 2) || !rate || rate > 192000 ||
         le16(data + 22) != 16 || size % (2u * channels))
         return NULL;
+    const size_t total_frames = size / (2u * channels);
+    /* Each channel uses one control byte per block and one byte per frame pair. */
+    const size_t blocks = total_frames / 28 + (total_frames % 28 != 0);
+    const size_t steps = total_frames / 2 + (total_frames % 2 != 0);
+    if (blocks + steps > (len - 24) / channels) return NULL;
     sc3k_xa_stream_t *s = calloc(1, sizeof(*s));
     if (!s) return NULL;
     s->data = data; s->len = len; s->offset = 24;
-    s->total_frames = size / (2u * channels); s->rate = rate;
+    s->total_frames = total_frames; s->rate = rate;
     s->channels = channels; s->loop = loop;
     return s;
 }
@@ -157,7 +162,12 @@ bool sc3k_xa_decode_all(const uint8_t *src, size_t len, int16_t **pcm, size_t *f
     if (!s) return false;
     int16_t *buf = malloc(s->total_frames * s->channels * sizeof(*buf));
     if (!buf) { sc3k_xa_stream_close(s); return false; }
-    *frames = sc3k_xa_stream_read_pcm(s, buf, s->total_frames);
+    if (sc3k_xa_stream_read_pcm(s, buf, s->total_frames) < s->total_frames) {
+        free(buf);
+        sc3k_xa_stream_close(s);
+        return false;
+    }
+    *frames = s->total_frames;
     *rate = s->rate; *channels = s->channels; *pcm = buf;
     sc3k_xa_stream_close(s);
     return true;

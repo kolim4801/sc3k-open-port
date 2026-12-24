@@ -49,6 +49,129 @@ static bool test_codecs(void)
     return true;
 }
 
+static bool round2_city(bool partial, bool *loaded, sc3k_city_info_t *info)
+{
+    enum { TERRAIN = 8 + 2 * 65 * 65 + 517, SAVE = TERRAIN + 8 + 15 };
+    uint8_t save[SAVE], file[12000] = {0};
+    memset(save, 0, sizeof save);
+    const uint8_t marker[] = {0xef, 0xbe, 0xad, 0xde};
+    memcpy(save, marker, 4); memcpy(save + 4, "\x25\x06\x51\x40", 4);
+    memcpy(save + TERRAIN, marker, 4); memcpy(save + TERRAIN + 4, marker, 4);
+    memcpy(save + TERRAIN + 8, marker, 4);
+    size_t size = TERRAIN + 8 + (partial ? 15 : 8), p = 68;
+#define PUT32(at, v) do { uint32_t x_ = (v); for (unsigned j_ = 0; j_ < 4; ++j_) file[(at) + j_] = (uint8_t)(x_ >> (8 * j_)); } while (0)
+    PUT32(0, 0x80c381d7u); PUT32(4, 0x035f62a4u); PUT32(8, 1); PUT32(16, 68);
+    PUT32(24, 0x62f42635u); PUT32(36, 0); /* info offset filled below */
+    p += 24; file[p++] = 0x10; file[p++] = 0xfb;
+    file[p++] = (uint8_t)(size >> 16); file[p++] = (uint8_t)(size >> 8); file[p++] = (uint8_t)size;
+    for (size_t i = 0; i < (size & ~(size_t)3); i += 4) {
+        file[p++] = 0xe0; memcpy(file + p, save + i, 4); p += 4;
+    }
+    file[p++] = (uint8_t)(0xfc + (size & 3));
+    memcpy(file + p, save + (size & ~(size_t)3), size & 3); p += size & 3;
+    PUT32(20, p - 68); PUT32(36, p); PUT32(40, 44); PUT32(p + 36, 200); p += 44;
+#undef PUT32
+    const char *dir = getenv("TMPDIR"); if (!dir || !*dir) dir = "/tmp";
+    char tmpdir[4096]; int n = snprintf(tmpdir, sizeof tmpdir, "%s/sc3k_round2_XXXXXX", dir);
+    if (n < 0 || (size_t)n >= sizeof tmpdir || !mkdtemp(tmpdir)) return false;
+    char path[sizeof tmpdir + sizeof "/city.sc3"];
+    snprintf(path, sizeof path, "%s/city.sc3", tmpdir);
+    FILE *fp = fopen(path, "wb");
+    if (!fp) { rmdir(tmpdir); return false; }
+    bool written = fwrite(file, 1, p, fp) == p; bool closed = fclose(fp) == 0;
+    sc3k_city_state_t *state = calloc(1, sizeof *state);
+    sc3k_world_meta_t *meta = calloc(1, sizeof *meta);
+    *loaded = written && closed && state && meta && sc3k_load_sc3_city_info(path, state, meta, info);
+    bool allocated = state && meta; free(state); free(meta); bool removed = unlink(path) == 0;
+    bool dir_removed = rmdir(tmpdir) == 0;
+    return written && closed && removed && dir_removed && allocated;
+}
+
+static bool test_round1_malformed_inputs(void)
+{
+    const uint8_t truncated_xa[] = {
+        'X', 'A', 'I', 0,
+        0x00, 0xc2, 0xeb, 0x0b, /* 200,000,000 decoded bytes, or 100,000,000 mono frames */
+        1, 0, 1, 0, 0x22, 0x56, 0, 0, /* PCM, mono, 22050 Hz */
+        0x44, 0xac, 0, 0, 2, 0, 16, 0,
+        0, 0, 0
+    };
+    int16_t *pcm = NULL;
+    size_t frames;
+    uint32_t rate;
+    uint16_t channels;
+    const bool decoded = sc3k_xa_decode_all(truncated_xa, sizeof truncated_xa,
+                                            &pcm, &frames, &rate, &channels);
+    const bool rejected = !decoded && pcm == NULL;
+    free(pcm);
+    CHECK(rejected);
+    CHECK(sc3k_xa_stream_open_mem(truncated_xa, sizeof truncated_xa, false) == NULL);
+    bool loaded; sc3k_city_info_t info;
+    CHECK(round2_city(true, &loaded, &info) && !loaded);
+    CHECK(round2_city(false, &loaded, &info) && loaded && !info.valid);
+
+    const uint8_t raw_sprite[] = {
+        3, 0, 0, 0, 0, 0, 0, 0,
+        2, 0, 0, 0, 2, 0, 0, 0, 8, 0, 0, 0,
+        0x10, 0xfb, 0, 0x80 /* RefPack magic with only four raw pixel bytes */
+    };
+    const uint32_t pixels[] = {0x10101010u, 0xfbfbfbfbu, 0, 0x80808080u};
+    sc3k_sprite_t sprite;
+    CHECK(sc3k_decode_sprite_blob(raw_sprite, sizeof raw_sprite, &sprite));
+    const bool matches = sprite.width == 2 && sprite.height == 2 && sprite.format == 0x003 &&
+                         sprite.rgba && memcmp(sprite.rgba, pixels, sizeof pixels) == 0;
+    sc3k_sprite_free(&sprite);
+    CHECK(matches);
+
+    const struct {
+        uint8_t bytes[44];
+        size_t len;
+        bool expected_open;
+    } archives[] = {
+        { /* Zero-sized entry at offset zero, followed by a terminator. */
+            {0xd7, 0x81, 0xc3, 0x80,
+             1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0},
+            44, true
+        },
+        { /* Second entry starts at 24 and its payload overlaps it by one byte. */
+            {0xd7, 0x81, 0xc3, 0x80,
+             1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+             4, 0, 0, 0, 5, 0, 0, 0, 6, 0, 0, 0, 43, 0, 0, 0, 1, 0, 0, 0},
+            44, false
+        },
+        { /* Magic followed by only 19 of the 20 directory entry bytes. */
+            {0xd7, 0x81, 0xc3, 0x80,
+             1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 24, 0, 0, 0, 1, 0, 0},
+            23, false
+        }
+    };
+    for (size_t i = 0; i < sizeof archives / sizeof archives[0]; ++i) {
+        const char *tmp_dir = getenv("TMPDIR");
+        if (!tmp_dir || !*tmp_dir) tmp_dir = "/tmp";
+        char path[4096];
+        const int path_len = snprintf(path, sizeof path, "%s/sc3k_round1_ixf_XXXXXX", tmp_dir);
+        CHECK(path_len >= 0 && (size_t)path_len < sizeof path);
+        const int fd = mkstemp(path);
+        CHECK(fd >= 0);
+        const bool written = write(fd, archives[i].bytes, archives[i].len) == (ssize_t)archives[i].len;
+        const bool closed = close(fd) == 0;
+        sc3k_archive_t archive = {0};
+        const bool opened = written && closed && sc3k_archive_open(&archive, path);
+        const bool index_ok = opened
+            ? archive.entry_count == 1 && archive.entries &&
+              archive.entries[0].type_id == 1 && archive.entries[0].instance_id == 2 &&
+              archive.entries[0].group_id == 3 && archive.entries[0].offset == 0 &&
+              archive.entries[0].size == 0
+            : !archive.mapping && !archive.mapping_size && !archive.entries && !archive.entry_count;
+        sc3k_archive_close(&archive);
+        const bool removed = unlink(path) == 0;
+        CHECK(written && closed && removed);
+        CHECK(opened == archives[i].expected_open);
+        CHECK(index_ok);
+    }
+    return true;
+}
+
 static bool test_ui_bitmaps(void)
 {
     const uint8_t rgb565[] = {
@@ -572,7 +695,8 @@ int main(int argc, char **argv)
     bool passed;
 
     adainit();
-    passed = test_codecs() && test_ui_bitmaps() && test_ui_bitmap_assets();
+    passed = test_codecs() && test_round1_malformed_inputs() &&
+             test_ui_bitmaps() && test_ui_bitmap_assets();
     if (passed && snprintf(path, sizeof path, "%s/Apps/Res", data_dir) >= (int)sizeof path)
         passed = false;
     if (passed && stat(path, &st) == 0 && S_ISDIR(st.st_mode)) {

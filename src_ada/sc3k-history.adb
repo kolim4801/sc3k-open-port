@@ -149,7 +149,9 @@ package body SC3K.History is
          end loop;
       end if;
       Undone_Chunks := Touched_Chunks;
-      if Meta.Current_Tick = Steps (Last).Tick_At_Step then
+      if Meta.Current_Tick = Steps (Last).Tick_At_Step
+        and then Steps (Last).Sequence_ID = Sequence
+      then
          Meta.Network_Graph_Dirty := Steps (Last).Prev_Net_Dirty;
          State.Chunk_Dirty_Bits := Steps (Last).Prev_Chunk_Dirty;
       else

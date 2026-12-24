@@ -18,7 +18,7 @@ enum { NET_HEADER_SIZE = 20, JOIN_REQ_SIZE = 12, CURSOR_SIZE = 12,
        JOIN_ACK_SIZE = 20 + 4 * SC3K_MAX_PLAYERS, ACTION_CAP = 64,
        LOCAL_QUEUE_CAP = 2 * ACTION_CAP, HISTORY_CAP = 128,
        COMMIT_CAP = SC3K_MAX_PLAYERS * ACTION_CAP + SC3K_MAX_PLAYERS - 1,
-       TURN_PREFIX_SIZE = 19, UDP_PACKET_CAP = 65507,
+       TURN_PREFIX_SIZE = 19, UDP_PACKET_CAP = 1200, UDP_RECV_CAP = 65507,
        PAYLOAD_CAP = UDP_PACKET_CAP - NET_HEADER_SIZE, RETRY_NS = 10000000 };
 enum { JOIN_REQ = 1, JOIN_ACK, TURN_INPUT, TURN_COMMIT, CURSOR };
 enum { ACT_ATTACH = 1, ACT_CMD, ACT_TRADE, ACT_PURCHASE, ACT_TRANSIT };
@@ -53,7 +53,8 @@ typedef struct {
     struct sockaddr_in addr;
     sc3k_player_attach_req_t attach_req;
     bool attach_pending;
-    uint64_t last_recv_ns, last_input_tick;
+    uint64_t input_wait_ns;
+    uint64_t last_acked_tick;
 } net_peer_t;
 
 typedef struct {
@@ -83,11 +84,15 @@ struct sc3k_net_ctx {
     bool is_host;
     bool protocol_mismatch;
     bool mismatch_warned;
+    bool transport_failed;
     uint8_t max_players, wait_peers;
     bool loaded_city;
     uint32_t hash_interval, next_seq;
     uint64_t current_tick;
     net_peer_t peers[SC3K_MAX_PLAYERS]; /* Slot 0 belongs to the host. */
+    bool reclaim_valid[SC3K_MAX_PLAYERS];
+    struct sockaddr_in reclaim_addr[SC3K_MAX_PLAYERS];
+    uint64_t reclaim_tick[SC3K_MAX_PLAYERS];
     sc3k_player_attach_req_t client_attach_req;
     bool client_initialized, ack_loaded_city;
     uint8_t ack_ruleset;
@@ -116,6 +121,7 @@ struct sc3k_net_ctx {
 };
 
 static const uint64_t CURSOR_TTL_NS = UINT64_C(2000000000);
+static const uint64_t INPUT_TIMEOUT_NS = UINT64_C(10000000000);
 
 static void expire_remote_cursors(sc3k_net_ctx_t *net)
 {
@@ -404,9 +410,27 @@ static size_t get_action(const uint8_t *p, size_t len, net_action_t *a)
     return size + 1;
 }
 
+static bool same_endpoint(const struct sockaddr_in *a, const struct sockaddr_in *b)
+{
+    return a->sin_addr.s_addr == b->sin_addr.s_addr && a->sin_port == b->sin_port;
+}
+
+static void release_peer(sc3k_net_ctx_t *net, uint8_t slot)
+{
+    if (net->peers[slot].active)
+        --net->stats.peer_count;
+    net->peers[slot] = (net_peer_t){0};
+    net->incoming[slot].valid = false;
+    net->incoming[slot].count = 0;
+    net->remote_cursor_active[slot] = false;
+    net->remote_cursor_seen[slot] = false;
+}
+
 static bool send_packet(sc3k_net_ctx_t *net, struct sockaddr_in *addr, uint8_t type,
                         uint8_t slot, uint64_t tick, uint8_t *payload, uint16_t len)
 {
+    if (len > PAYLOAD_CAP || net->transport_failed)
+        return false;
     uint8_t header[NET_HEADER_SIZE];
     put_header(header, (net_header_t){ type, slot, len, net->next_seq++, tick });
     struct iovec parts[] = { { header, sizeof header }, { payload, len } };
@@ -416,6 +440,26 @@ static bool send_packet(sc3k_net_ctx_t *net, struct sockaddr_in *addr, uint8_t t
     do {
         sent = sendmsg(net->fd, &msg, 0);
     } while (sent < 0 && errno == EINTR);
+    if (sent < 0 && errno == EMSGSIZE) {
+        fprintf(stderr, "Error: UDP packet exceeds transport size limit\n");
+        if (net->is_host) {
+            for (uint8_t i = 1; i < net->max_players; ++i) {
+                if ((net->peers[i].active || net->peers[i].attach_pending) &&
+                    same_endpoint(&net->peers[i].addr, addr)) {
+                    if (net->peers[i].active) {
+                        net->reclaim_valid[i] = true;
+                        net->reclaim_addr[i] = net->peers[i].addr;
+                        net->reclaim_tick[i] = net->peers[i].last_acked_tick;
+                    }
+                    release_peer(net, i);
+                    break;
+                }
+            }
+        } else {
+            net->transport_failed = true;
+            net->stats.connected = false;
+        }
+    }
     if (sent != (ssize_t)(sizeof header + len))
         return false;
     net->stats.bytes_sent += (uint64_t)sent;
@@ -445,10 +489,6 @@ static sc3k_net_ctx_t *create_net(uint16_t port, uint32_t hash_interval)
     if (flags < 0 || fcntl(net->fd, F_SETFL, flags | O_NONBLOCK) < 0 ||
         fcntl(net->fd, F_SETFD, FD_CLOEXEC) < 0)
         goto fail;
-    int reuse = 1;
-    if (setsockopt(net->fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof reuse) < 0)
-        goto fail;
-
     struct sockaddr_in local = { .sin_family = AF_INET, .sin_port = htons(port),
                                  .sin_addr.s_addr = htonl(INADDR_ANY) };
     socklen_t len = sizeof local;
@@ -674,54 +714,79 @@ static bool get_turn(const uint8_t *p, size_t len, net_action_t *actions,
     return true;
 }
 
-static bool same_endpoint(const struct sockaddr_in *a, const struct sockaddr_in *b)
+static void send_join_ack(sc3k_net_ctx_t *net, const sc3k_world_meta_t *meta,
+                          struct sockaddr_in *addr, uint8_t slot)
 {
-    return a->sin_addr.s_addr == b->sin_addr.s_addr && a->sin_port == b->sin_port;
-}
-
-static void recv_join_req(sc3k_net_ctx_t *net, const sc3k_world_meta_t *meta,
-                          struct sockaddr_in *from, const uint8_t *payload)
-{
-    sc3k_player_attach_req_t req = get_join_req(payload);
-    uint8_t slot = UINT8_MAX;
-    uint8_t free_slot = UINT8_MAX;
-    for (uint8_t i = 1; i < net->max_players; ++i) {
-        if (net->peers[i].active && same_endpoint(&net->peers[i].addr, from)) {
-            slot = i;
-            break;
-        }
-        if (!net->peers[i].active && free_slot == UINT8_MAX)
-            free_slot = i;
-    }
-    if (slot == UINT8_MAX && free_slot != UINT8_MAX &&
-        (net->loaded_city || meta->current_tick < HISTORY_CAP)) {
-        uint8_t requested = req.joining_player_slot;
-        slot = requested > 0 && requested < net->max_players && !net->peers[requested].active
-            ? requested : free_slot;
-        net->remote_cursors[slot] = (sc3k_remote_cursor_t){0};
-        net->remote_cursor_active[slot] = false;
-        net->remote_cursor_seen[slot] = false;
-        net->remote_cursor_seq[slot] = 0;
-        net->remote_cursor_last_ns[slot] = 0;
-        req.joining_player_slot = slot;
-        net->peers[slot] = (net_peer_t){ .active = true, .addr = *from,
-            .attach_req = req, .attach_pending = true };
-        net->mayor_colors[slot] = req.mayor_color_rgba;
-        ++net->stats.peer_count;
-    }
     join_ack_t ack = { .global_seed = meta->global_seed, .current_tick = meta->current_tick,
         .ruleset = meta->ruleset, .assigned_slot = slot, .accepted = slot != UINT8_MAX,
         .loaded_city = net->loaded_city };
     memcpy(ack.mayor_colors, net->mayor_colors, sizeof ack.mayor_colors);
     uint8_t reply[JOIN_ACK_SIZE];
     put_join_ack(reply, &ack);
-    send_packet(net, from, JOIN_ACK, 0, meta->current_tick, reply, sizeof reply);
+    send_packet(net, addr, JOIN_ACK, 0, meta->current_tick, reply, sizeof reply);
+}
+
+static void recv_join_req(sc3k_net_ctx_t *net, const sc3k_world_meta_t *meta,
+                          struct sockaddr_in *from, const uint8_t *payload)
+{
+    sc3k_player_attach_req_t req = get_join_req(payload);
+    uint8_t slot = UINT8_MAX, requested = req.joining_player_slot;
+    for (uint8_t i = 1; i < net->max_players; ++i) {
+        const net_peer_t *peer = &net->peers[i];
+        if (peer->active || peer->attach_pending) {
+            if (same_endpoint(&peer->addr, from)) {
+                if (peer->active)
+                    send_join_ack(net, meta, from, i);
+                return;
+            }
+        } else if (!meta->players[i].active_flag && (slot == UINT8_MAX || i == requested)) {
+            slot = i;
+        }
+    }
+    for (uint8_t i = 1; i < net->max_players; ++i) {
+        const net_peer_t *peer = &net->peers[i];
+        if (peer->active || peer->attach_pending || !meta->players[i].active_flag ||
+            !net->reclaim_valid[i] || !same_endpoint(&net->reclaim_addr[i], from))
+            continue;
+        net->reclaim_valid[i] = false;
+        uint64_t reclaim_tick = net->reclaim_tick[i];
+        const turn_commit_t *commit = &net->commit_ring[reclaim_tick % HISTORY_CAP];
+        if (meta->current_tick >= reclaim_tick &&
+            meta->current_tick - reclaim_tick <= HISTORY_CAP &&
+            (reclaim_tick == meta->current_tick || (commit->valid && commit->tick == reclaim_tick))) {
+            net->peers[i] = (net_peer_t){ .active = true, .addr = *from,
+                .input_wait_ns = 0, .last_acked_tick = reclaim_tick };
+            ++net->stats.peer_count;
+            net->incoming[i].valid = false;
+            net->incoming[i].count = 0;
+            send_join_ack(net, meta, from, i);
+        } else {
+            send_join_ack(net, meta, from, UINT8_MAX);
+        }
+        return;
+    }
+    /* No state snapshot transfer exists; reject joins once required commit_ring history is unavailable. */
+    if (slot == UINT8_MAX || net->stats.ticks_committed >= HISTORY_CAP ||
+        (!net->loaded_city && meta->current_tick >= HISTORY_CAP)) {
+        send_join_ack(net, meta, from, UINT8_MAX);
+        return;
+    }
+    if (req.initial_span_chunks < 1 || req.initial_span_chunks > 2 ||
+        req.attach_direction > 4 || req.target_neighbor_slot >= net->max_players ||
+        !meta->players[req.target_neighbor_slot].active_flag) {
+        send_join_ack(net, meta, from, UINT8_MAX);
+        return;
+    }
+    req.joining_player_slot = slot;
+    net->peers[slot] = (net_peer_t){ .addr = *from, .attach_req = req, .attach_pending = true };
 }
 
 static void recv_join_ack(sc3k_net_ctx_t *net, const uint8_t *payload)
 {
     join_ack_t ack;
     get_join_ack(payload, &ack);
+    if (ack.accepted && net->transport_failed)
+        return;
     if (ack.accepted && (ack.assigned_slot == 0 || ack.assigned_slot >= net->max_players))
         return;
     net->stats.connected = ack.accepted;
@@ -834,6 +899,9 @@ static void recv_turn_input(sc3k_net_ctx_t *net, const sc3k_world_meta_t *meta,
     if (!get_turn(payload, h.payload_len, input.actions, NULL, ACTION_CAP, &input.count, &hash))
         return;
 
+    if (h.tick <= meta->current_tick && h.tick > net->peers[h.player_slot].last_acked_tick)
+        net->peers[h.player_slot].last_acked_tick = h.tick;
+
     size_t allowed_count = 0;
     for (size_t i = 0; i < input.count; ++i) {
         if (action_allowed_for_peer(meta, net->max_players, h.player_slot, &input.actions[i]))
@@ -881,7 +949,7 @@ enum { RECV_PACKET_BUDGET = 256 };
 
 static void recv_all(sc3k_net_ctx_t *net, const sc3k_world_meta_t *meta)
 {
-    uint8_t packet[UDP_PACKET_CAP];
+    uint8_t packet[UDP_RECV_CAP];
     for (unsigned count = 0; count < RECV_PACKET_BUDGET; ++count) {
         struct sockaddr_in from;
         socklen_t from_len = sizeof from;
@@ -932,8 +1000,15 @@ static void recv_all(sc3k_net_ctx_t *net, const sc3k_world_meta_t *meta)
                 recv_join_req(net, meta, &from, payload);
                 continue;
             }
-            if (slot == 0 || slot >= net->max_players || !net->peers[slot].active ||
-                !same_endpoint(&net->peers[slot].addr, &from))
+            if (slot == 0 || slot >= net->max_players)
+                continue;
+            if (!net->peers[slot].active) {
+                if (h.msg_type == TURN_INPUT && net->reclaim_valid[slot] &&
+                    same_endpoint(&net->reclaim_addr[slot], &from))
+                    send_join_ack(net, meta, &from, UINT8_MAX);
+                continue;
+            }
+            if (!same_endpoint(&net->peers[slot].addr, &from))
                 continue;
             if (h.msg_type == TURN_INPUT)
                 recv_turn_input(net, meta, h, payload);
@@ -973,11 +1048,36 @@ static void step_commit(sc3k_net_ctx_t *net, sc3k_city_state_t **cur_state,
                         const turn_commit_t *commit)
 {
     uint8_t local_slot = net->is_host ? 0 : net->stats.assigned_slot;
-    for (size_t i = 0; i < commit->count; ++i)
-        if (!apply_action(*cur_state, meta, &commit->actions[i]) &&
-            commit->senders[i] == local_slot &&
-            commit->actions[i].kind != ACT_ATTACH)
+    for (size_t i = 0; i < commit->count; ++i) {
+        const net_action_t *action = &commit->actions[i];
+        bool applied = apply_action(*cur_state, meta, action);
+        if (!applied && commit->senders[i] == local_slot && action->kind != ACT_ATTACH)
             ++net->rejected_count;
+        if (!net->is_host || commit->senders[i] != 0 || action->kind != ACT_ATTACH)
+            continue;
+        uint8_t slot = action->attach.joining_player_slot;
+        if (slot == 0 || slot >= net->max_players || !net->peers[slot].attach_pending)
+            continue;
+        net_peer_t *peer = &net->peers[slot];
+        if (!applied) {
+            send_join_ack(net, meta, &peer->addr, UINT8_MAX);
+            release_peer(net, slot);
+            continue;
+        }
+        peer->attach_pending = false;
+        peer->active = true;
+        peer->input_wait_ns = 0;
+        peer->last_acked_tick = net->loaded_city ? (meta->current_tick - net->stats.ticks_committed) : 0;
+        net->reclaim_valid[slot] = false;
+        net->remote_cursors[slot] = (sc3k_remote_cursor_t){0};
+        net->remote_cursor_active[slot] = false;
+        net->remote_cursor_seen[slot] = false;
+        net->remote_cursor_seq[slot] = 0;
+        net->remote_cursor_last_ns[slot] = 0;
+        net->mayor_colors[slot] = peer->attach_req.mayor_color_rgba;
+        ++net->stats.peer_count;
+        send_join_ack(net, meta, &peer->addr, slot);
+    }
     sc3k_sim_step_tick(*cur_state, *alt_state, meta);
     sc3k_city_state_t *previous = *cur_state;
     *cur_state = *alt_state;
@@ -990,13 +1090,32 @@ static bool step_host(sc3k_net_ctx_t *net, sc3k_city_state_t **cur_state,
                       sc3k_city_state_t **alt_state, sc3k_world_meta_t *meta)
 {
     uint64_t tick = meta->current_tick;
-    if (tick == 0 && net->stats.peer_count < net->wait_peers)
-        return false;
+    uint64_t now = sc3k_monotonic_ns();
+    unsigned pending_attach = 0;
+    bool waiting = false;
     for (uint8_t slot = 1; slot < net->max_players; ++slot) {
-        if (net->peers[slot].active &&
-            (!net->incoming[slot].valid || net->incoming[slot].tick != tick))
-            return false;
+        net_peer_t *peer = &net->peers[slot];
+        pending_attach += peer->attach_pending;
+        if (!peer->active)
+            continue;
+        if (net->incoming[slot].valid && net->incoming[slot].tick == tick) {
+            peer->input_wait_ns = 0;
+        } else if (peer->input_wait_ns == 0) {
+            peer->input_wait_ns = now;
+            waiting = true;
+        } else if (now - peer->input_wait_ns >= INPUT_TIMEOUT_NS) {
+            net->reclaim_valid[slot] = true;
+            net->reclaim_addr[slot] = peer->addr;
+            net->reclaim_tick[slot] = peer->last_acked_tick;
+            send_join_ack(net, meta, &peer->addr, UINT8_MAX);
+            release_peer(net, slot);
+        } else {
+            waiting = true;
+        }
     }
+    if (waiting || (net->stats.ticks_committed == 0 &&
+                    net->stats.peer_count + pending_attach < net->wait_peers))
+        return false;
 
     turn_commit_t *commit = &net->commit_ring[tick % HISTORY_CAP];
     commit->valid = true;
@@ -1008,8 +1127,8 @@ static bool step_host(sc3k_net_ctx_t *net, sc3k_city_state_t **cur_state,
         net_peer_t *peer = &net->peers[slot];
         if (peer->attach_pending) {
             net_action_t attach = { .kind = ACT_ATTACH, .attach = peer->attach_req };
-            if (append_actions(commit, &remaining, 0, &attach, 1) == 1)
-                peer->attach_pending = false;
+            if (append_actions(commit, &remaining, 0, &attach, 1) == 0)
+                break;
         }
     }
     const net_action_t *srcs[SC3K_MAX_PLAYERS] = {0};
@@ -1056,6 +1175,7 @@ static bool step_host(sc3k_net_ctx_t *net, sc3k_city_state_t **cur_state,
         turn_input_t *input = &net->incoming[slot];
         input->valid = false;
         input->count = 0;
+        net->peers[slot].input_wait_ns = 0;
     }
 
     step_commit(net, cur_state, alt_state, meta, commit);
@@ -1075,7 +1195,7 @@ static bool step_client(sc3k_net_ctx_t *net, sc3k_city_state_t **cur_state,
                         sc3k_city_state_t **alt_state, sc3k_world_meta_t *meta)
 {
     if (!net->stats.connected) {
-        if (net->protocol_mismatch)
+        if (net->protocol_mismatch || net->transport_failed)
             return false;
         uint64_t now = sc3k_monotonic_ns();
         if (now - net->last_join_ns >= RETRY_NS)
@@ -1165,7 +1285,15 @@ static bool step_client(sc3k_net_ctx_t *net, sc3k_city_state_t **cur_state,
     if (!input->valid || input->tick != tick) {
         input->valid = true;
         input->tick = tick;
-        size_t take = net->local_count <= ACTION_CAP ? net->local_count : ACTION_CAP;
+        size_t remaining = PAYLOAD_CAP - TURN_PREFIX_SIZE;
+        size_t take = 0;
+        while (take < net->local_count && take < ACTION_CAP) {
+            size_t size = action_wire_size(&net->local_actions[take]);
+            if (size > remaining)
+                break;
+            remaining -= size;
+            ++take;
+        }
         input->count = take;
         memcpy(input->actions, net->local_actions, take * sizeof input->actions[0]);
         memcpy(net->pending_seqs, net->local_seqs, take * sizeof net->pending_seqs[0]);
@@ -1181,7 +1309,7 @@ static bool step_client(sc3k_net_ctx_t *net, sc3k_city_state_t **cur_state,
     } else if (now - net->last_input_ns < RETRY_NS) {
         return false;
     }
-    uint8_t payload[TURN_PREFIX_SIZE + ACTION_CAP * (10 + 4 * SC3K_MAX_LINE_STOPS)];
+    uint8_t payload[PAYLOAD_CAP];
     uint16_t len = put_turn(payload, sizeof payload, input->actions, NULL, input->count,
                             net->pending_input_hash);
     if (len)

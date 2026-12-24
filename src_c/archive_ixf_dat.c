@@ -4,6 +4,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -42,7 +43,8 @@ static bool read_index(sc3k_archive_t *archive)
     if (le32(archive->mapping) != 0x80c381d7u)
         return false;
 
-    for (size_t pos = 4; pos < limit && size - pos >= 20; pos += 20) {
+    for (size_t pos = 4; pos < limit; pos += 20) {
+        if (limit - pos < 20) return false;
         const uint8_t *p = archive->mapping + pos;
         sc3k_tgi_entry_t entry = {
             .type_id = le32(p),
@@ -53,9 +55,9 @@ static bool read_index(sc3k_archive_t *archive)
         };
         if (!(entry.type_id | entry.instance_id | entry.group_id | entry.offset | entry.size))
             break;
-        if (entry.offset > size || entry.size > size - entry.offset)
+        if ((entry.size && entry.offset < pos + 20) || entry.offset > size || entry.size > size - entry.offset)
             return false;
-        if (entry.offset && entry.offset < limit)
+        if (entry.size && entry.offset < limit)
             limit = entry.offset;
         if (archive->entry_count == capacity) {
             if (capacity > SIZE_MAX / sizeof(entry) / 2)
@@ -776,7 +778,8 @@ const uint32_t *sc3k_assets_get_land_palette(sc3k_assets_t *assets, uint32_t pal
     size_t size;
     const uint8_t *bmp = sc3k_assets_lookup(assets, 0x455a72b1u, 0x62b9da24u,
                                             palette_id, &size);
-    if (!bmp || size < 54 || memcmp(bmp, "BM", 2) || le32(bmp + 14) < 40 ||
+    if (!bmp || size < 54 || memcmp(bmp, "BM", 2) ||
+        le32(bmp + 14) < 40 || le32(bmp + 14) > size - 14 ||
         le32(bmp + 18) != 32 || (le32(bmp + 22) != 512 &&
         le32(bmp + 22) != (uint32_t)-512) || le16(bmp + 26) != 1 ||
         le16(bmp + 28) != 24 || le32(bmp + 30) != 0)
@@ -836,19 +839,23 @@ static void read_city_info(section_t info, sc3k_city_info_t *out)
     }
     if (info.size >= 36)
         out->year = le32(info.data + 32);
-    if (info.size < 44)
+    if (info.size < 40)
         return;
     size_t mayor_len = le32(info.data + 36);
-    if (mayor_len > info.size - 44)
+    if (info.size < 44 || mayor_len > info.size - 44) {
+        out->valid = false;
         return;
-    size_t copied = mayor_len < sizeof(out->mayor_name) ? mayor_len : sizeof(out->mayor_name) - 1;
-    memcpy(out->mayor_name, info.data + 40, copied);
-    out->mayor_name[copied] = '\0';
+    }
     size_t pos = 40 + mayor_len;
     size_t city_len = le32(info.data + pos);
     pos += 4;
-    if (city_len > info.size - pos)
+    if (city_len > info.size - pos) {
+        out->valid = false;
         return;
+    }
+    size_t copied = mayor_len < sizeof(out->mayor_name) ? mayor_len : sizeof(out->mayor_name) - 1;
+    memcpy(out->mayor_name, info.data + 40, copied);
+    out->mayor_name[copied] = '\0';
     copied = city_len < sizeof(out->city_name) ? city_len : sizeof(out->city_name) - 1;
     memcpy(out->city_name, info.data + pos, copied);
     out->city_name[copied] = '\0';
@@ -948,9 +955,13 @@ static void load_buildings(sc3k_city_state_t *state, section_t block, unsigned n
     }
 }
 
-static void load_network(sc3k_city_state_t *state, section_t block, unsigned number, unsigned n)
+static bool load_network(sc3k_city_state_t *state, section_t block, unsigned number, unsigned n)
 {
-    size_t limit = block.size >= 8 ? block.size - 4 : block.size;
+    if (block.size == 0 || block.size == 4)
+        return true;
+    if (block.size < 8 || (block.size - 8) % 8 != 0)
+        return false;
+    size_t limit = block.size - 4;
     for (size_t pos = 4; pos + 8 <= limit; pos += 8) {
         uint32_t packed = le32(block.data + pos);
         unsigned x = packed & 0x7ffu;
@@ -1000,6 +1011,7 @@ static void load_network(sc3k_city_state_t *state, section_t block, unsigned num
         else
             state->road_flags[z][x] |= SC3K_ROAD_STREET;
     }
+    return true;
 }
 
 static void load_land_value(sc3k_city_state_t *state, section_t save, size_t pos, unsigned n)
@@ -1124,11 +1136,17 @@ static void load_budget_taxes(sc3k_world_meta_t *meta, section_t save, size_t st
             r_tax = r_tax > 20u ? 20u : r_tax;
             c_tax = c_tax > 20u ? 20u : c_tax;
             i_tax = i_tax > 20u ? 20u : i_tax;
-            sc3k_tax_matrix_t *taxes = &meta->players[0].taxes;
-            taxes->res_low = taxes->res_med = taxes->res_high = r_tax;
-            taxes->com_svc_low = taxes->com_svc_high = taxes->com_off_med = taxes->com_off_high = c_tax;
-            taxes->ind_agri = taxes->ind_dirty = taxes->ind_mfg = taxes->ind_ht = i_tax;
             if (out_budget) {
+                const size_t dept_end = 335u + 6u * 117u;
+                if (span - q < dept_end)
+                    continue;
+                const uint8_t *tail = d + q + dept_end;
+                size_t tail_len = span - q - dept_end;
+                if (tail_len < 212u)
+                    continue;
+                uint32_t n_loans = le32(tail + 208);
+                if (n_loans > 1024u || n_loans > (tail_len - 212u) / 25u)
+                    continue;
                 out_budget->found = true;
                 out_budget->r_tax = r_tax;
                 out_budget->c_tax = c_tax;
@@ -1139,50 +1157,44 @@ static void load_budget_taxes(sc3k_world_meta_t *meta, section_t save, size_t st
                 out_budget->r_ytd = le32(d + q + 9 + 96);
                 out_budget->c_ytd = le32(d + q + 118 + 96);
                 out_budget->i_ytd = le32(d + q + 227 + 96);
-                if (span - q >= 335 + 6 * 117) {
-                    for (unsigned k = 0; k < 6u; ++k) {
-                        size_t doff = q + 335 + (size_t)k * 117;
-                        out_budget->dept_funding[k] = d[doff + 4];
-                        out_budget->dept_expense[k] = le32(d + doff + 5);
-                        out_budget->dept_exp_total += (int64_t)out_budget->dept_expense[k];
-                        out_budget->dept_exp_ytd += (int64_t)le32(d + doff + 5 + 104);
-                    }
-                    size_t after = q + 335 + 6 * 117;
-                    const uint8_t *tail = d + after;
-                    size_t tail_len = span - after;
-                    if (tail_len >= 212u) {
-                        out_budget->ord_exp_ytd = le32(tail);
-                        out_budget->ord_inc_ytd = le32(tail + 8);
-                        out_budget->ord_exp_mo = le32(tail + 16);
-                        out_budget->ord_inc_mo = le32(tail + 24);
-                        uint32_t n_loans = le32(tail + 208);
-                        if (n_loans <= 1024u && (size_t)n_loans * 25u <= tail_len - 212u) {
-                            for (uint32_t li = 0; li < n_loans; ++li) {
-                                const uint8_t *rec = tail + 212 + (size_t)li * 25u;
-                                uint32_t already_paid = le32(rec + 17);
-                                uint32_t monthly_pay = le32(rec + 21);
-                                out_budget->loan_exp_mo += (uint64_t)monthly_pay;
-                                uint64_t est = (uint64_t)monthly_pay * (uint64_t)completed_months;
-                                out_budget->loan_exp_ytd += est < already_paid ? est : already_paid;
-                            }
-                            size_t p = 212u + (size_t)n_loans * 25u;
-                            size_t rem = tail_len - p;
-                            if (rem >= 312u) {
-                                out_budget->transit_inc_ytd = le32(tail + p + 300);
-                                out_budget->transit_inc_mo = le32(tail + p + 308);
-                            }
-                            if (rem >= 460u) {
-                                out_budget->nd_inc_ytd = le32(tail + p + 412);
-                                out_budget->bd_inc_ytd = le32(tail + p + 420);
-                                out_budget->nd_exp_ytd = le32(tail + p + 428);
-                                out_budget->nd_inc_mo = le32(tail + p + 436);
-                                out_budget->bd_inc_mo = le32(tail + p + 444);
-                                out_budget->nd_exp_mo = le32(tail + p + 452);
-                            }
-                        }
-                    }
+                for (unsigned k = 0; k < 6u; ++k) {
+                    size_t doff = q + 335 + (size_t)k * 117;
+                    out_budget->dept_funding[k] = d[doff + 4];
+                    out_budget->dept_expense[k] = le32(d + doff + 5);
+                    out_budget->dept_exp_total += (int64_t)out_budget->dept_expense[k];
+                    out_budget->dept_exp_ytd += (int64_t)le32(d + doff + 5 + 104);
+                }
+                out_budget->ord_exp_ytd = le32(tail);
+                out_budget->ord_inc_ytd = le32(tail + 8);
+                out_budget->ord_exp_mo = le32(tail + 16);
+                out_budget->ord_inc_mo = le32(tail + 24);
+                for (uint32_t li = 0; li < n_loans; ++li) {
+                    const uint8_t *rec = tail + 212 + (size_t)li * 25u;
+                    uint32_t already_paid = le32(rec + 17);
+                    uint32_t monthly_pay = le32(rec + 21);
+                    out_budget->loan_exp_mo += (uint64_t)monthly_pay;
+                    uint64_t est = (uint64_t)monthly_pay * (uint64_t)completed_months;
+                    out_budget->loan_exp_ytd += est < already_paid ? est : already_paid;
+                }
+                size_t p = 212u + (size_t)n_loans * 25u;
+                size_t rem = tail_len - p;
+                if (rem >= 312u) {
+                    out_budget->transit_inc_ytd = le32(tail + p + 300);
+                    out_budget->transit_inc_mo = le32(tail + p + 308);
+                }
+                if (rem >= 460u) {
+                    out_budget->nd_inc_ytd = le32(tail + p + 412);
+                    out_budget->bd_inc_ytd = le32(tail + p + 420);
+                    out_budget->nd_exp_ytd = le32(tail + p + 428);
+                    out_budget->nd_inc_mo = le32(tail + p + 436);
+                    out_budget->bd_inc_mo = le32(tail + p + 444);
+                    out_budget->nd_exp_mo = le32(tail + p + 452);
                 }
             }
+            sc3k_tax_matrix_t *taxes = &meta->players[0].taxes;
+            taxes->res_low = taxes->res_med = taxes->res_high = r_tax;
+            taxes->com_svc_low = taxes->com_svc_high = taxes->com_off_med = taxes->com_off_high = c_tax;
+            taxes->ind_agri = taxes->ind_dirty = taxes->ind_mfg = taxes->ind_ht = i_tax;
             return;
         }
     }
@@ -1213,6 +1225,11 @@ static void load_rci_demand(sc3k_world_meta_t *meta, section_t save, size_t star
     }
 }
 
+static bool is_zone_grid(section_t s, unsigned n)
+{
+    return s.size >= 12 + 4 * (size_t)n * n && le32(s.data + 4) == n && le32(s.data + 8) == n;
+}
+
 static unsigned load_sections(sc3k_city_state_t *state, sc3k_world_meta_t *meta, section_t save,
                               unsigned completed_months, sc3k_parsed_budget_t *out_budget)
 {
@@ -1238,21 +1255,34 @@ static unsigned load_sections(sc3k_city_state_t *state, sc3k_world_meta_t *meta,
     }
     if (!n)
         n = terrain_side(blocks[0].size);
-    if (!n || blocks[0].size < 8 + 2 * (n + 1) * (n + 1) ||
+    if (!n || !blocks[0].data || blocks[0].size < 8 + 2 * (n + 1) * (n + 1) ||
         le32(blocks[0].data + 4) != 0x40510625u)
         return 0;
+    unsigned zone_index = UINT_MAX;
+    pos = next_marker(save, 0);
+    for (unsigned index = 0; index <= 6 && pos < save.size; ++index) {
+        size_t end = next_marker(save, pos + 4);
+        if (is_zone_grid((section_t){save.data + pos, end - pos}, n)) {
+            zone_index = index;
+            break;
+        }
+        pos = end;
+    }
     sc3k_sim_init(state, meta, 0x5C300001ULL, SC3K_RULESET_CLASSIC_3000);
     load_terrain(state, blocks[0].data + 8, n);
     load_buildings(state, blocks[1], n);
-    for (unsigned i = 3; i <= 5; ++i)
-        load_network(state, blocks[i], i, n);
+    for (unsigned i = 3; i <= 5; ++i) {
+        if (i == zone_index || (blocks[i].size == 24 && i + 1 == zone_index))
+            break;
+        if (!load_network(state, blocks[i], i, n))
+            return 0;
+    }
     load_land_value(state, save, later, n);
     for (pos = next_marker(save, 0); pos < save.size;) {
         size_t end = next_marker(save, pos + 4);
-        size_t span = end - pos;
-        const uint8_t *sec = save.data + pos;
-        if (span >= 12 + 4 * (size_t)n * n && le32(sec + 4) == n && le32(sec + 8) == n) {
-            load_zones(state, (section_t){sec, span}, n);
+        section_t block = {save.data + pos, end - pos};
+        if (is_zone_grid(block, n)) {
+            load_zones(state, block, n);
             break;
         }
         pos = end;

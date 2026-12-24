@@ -92,10 +92,11 @@ package body SC3K.Commands is
 
       procedure Add_Fill (X, Y : Integer) is
       begin
-         if Count = 4096 or else not Eligible_Fill (X, Y) then return; end if;
+         if Failed or else not Eligible_Fill (X, Y) then return; end if;
          for I in 1 .. Count loop
             if FF_X (I - 1) = Tile_Coord (X) and then FF_Y (I - 1) = Tile_Coord (Y) then return; end if;
          end loop;
+         if Count = 4096 then Failed := True; return; end if;
          FF_X (Count) := Tile_Coord (X); FF_Y (Count) := Tile_Coord (Y);
          Visited (Count / 8) := Visited (Count / 8) or Byte_Val (2 ** (Count mod 8));
          Count := Count + 1;
@@ -205,6 +206,9 @@ package body SC3K.Commands is
          else
             case Cmd.Cmd_Kind is
                when 1 =>
+                  if B /= 0 and then Line_Building /= 0 then
+                     SC3K.Civic.Unregister_Station (TX, TY);
+                  end if;
                   if Road /= 0 then
                      State.Road_Flags (TY, TX) := Road; State.Building_ID (TY, TX) := Line_Building;
                      if Meta.Players (Player_ID (Cmd.Player_Slot)).Auto_Water_Pipes /= 0 then
@@ -214,6 +218,9 @@ package body SC3K.Commands is
                         declare NX : constant Tile_Coord := Tile_Coord (Neighbor_X); NY : constant Tile_Coord := Tile_Coord (Neighbor_Y);
                         begin
                            SC3K.History.Record_Tile_Before (State, NX, NY);
+                           if State.Building_ID (NY, NX) /= 0 then
+                              SC3K.Civic.Unregister_Station (NX, NY);
+                           end if;
                            State.Road_Flags (TY, TX) := 2; State.Building_ID (TY, TX) := 16#2BC4#;
                            State.Road_Flags (NY, NX) := 2; State.Building_ID (NY, NX) := 16#2BC4#;
                            State.Built_Month_Stamp (NY, NX) := Meta.Current_Month_Index; Dirty (NX, NY);
@@ -224,14 +231,19 @@ package body SC3K.Commands is
                   elsif Cmd.Tool_Subtype = 103 then State.Utility_Mask (TY, TX) := Util or 4;
                   else State.Utility_Mask (TY, TX) := Util or 8; end if;
                when 2 | 3 => State.Zone_Type (TY, TX) := Z;
-               when 4 => State.Building_ID (TY, TX) := Cmd.Tool_Subtype;
+               when 4 =>
+                  if B /= 0 then SC3K.Civic.Unregister_Station (TX, TY); end if;
+                  State.Building_ID (TY, TX) := Cmd.Tool_Subtype;
                   State.Utility_Mask (TY, TX) := (Util and 16#3F#) or Byte_Val (((Natural (Cmd.Modifiers) / 16) mod 4) * 64);
                   SC3K.Civic.Register_Station (TX, TY, Cmd.Player_Slot, Cmd.Tool_Subtype);
                when 6 =>
+                  if B /= 0 and then Tag in 1 | 3 then
+                     SC3K.Civic.Unregister_Station (TX, TY);
+                  end if;
                   case Tag is
                      when 0 => State.Zone_Type (TY, TX) := Byte_Val (Payload and 16#FF#);
                      when 1 =>
-                        State.Road_Flags (TY, TX) := Byte_Val (Payload and 16#FF#);
+                        State.Road_Flags (TY, TX) := Byte_Val (Payload and 16#DF#);
                         State.Building_ID (TY, TX) := (if (Payload and 4) /= 0 then 16#3ACB# elsif (Payload and 2) /= 0 then 16#2BC4# else 16#001D#);
                      when 2 => State.Utility_Mask (TY, TX) := Util or Byte_Val (Payload and 16#2D#);
                      when others => State.Building_ID (TY, TX) := Payload;
@@ -259,7 +271,9 @@ package body SC3K.Commands is
                              (if NH >= 30 then Util and not 16#10# else Util or 16#10#);
                         end;
                      when 3 => State.Terrain_Height (TY, TX) := 24; State.Utility_Mask (TY, TX) := Util or 16#10#;
-                     when others => State.Building_ID (TY, TX) := 16#0006#;
+                     when others =>
+                        if B /= 0 then SC3K.Civic.Unregister_Station (TX, TY); end if;
+                        State.Building_ID (TY, TX) := 16#0006#;
                   end case;
                when 9 => State.District_ID (TY, TX) := Z;
                when 10 =>
@@ -359,6 +373,7 @@ package body SC3K.Commands is
          end if;
          Horizontal := abs (X1 - X0) >= abs (Y1 - Y0);
       elsif Cmd.Cmd_Kind = 8 and then Cmd.Tool_Subtype > 4 then return -1;
+      elsif Cmd.Cmd_Kind = 9 and then Natural (Z) >= Max_Districts then return -1;
       elsif Cmd.Cmd_Kind = 10 and then Cmd.Tool_Subtype /= 0 and then Cmd.Tool_Subtype /= 1
         and then Cmd.Tool_Subtype /= 2 and then Cmd.Tool_Subtype /= 64 and then Cmd.Tool_Subtype /= 128 then return -1;
       elsif Is_Wildcard_Commit then
@@ -372,12 +387,13 @@ package body SC3K.Commands is
          Add_Fill (X0, Y0);
          declare I : Natural := 0;
          begin
-            while I < Count loop
+            while I < Count and then not Failed loop
                declare X : constant Integer := Integer (FF_X (I)); Y : constant Integer := Integer (FF_Y (I));
                begin Add_Fill (X - 1, Y); Add_Fill (X + 1, Y); Add_Fill (X, Y - 1); Add_Fill (X, Y + 1); end;
                I := I + 1;
             end loop;
          end;
+         if Failed then return -1; end if;
       end if;
       Traverse (False);
       if Failed then return -1; end if;

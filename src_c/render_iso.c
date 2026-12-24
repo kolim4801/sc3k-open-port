@@ -14,7 +14,7 @@ typedef struct {
 typedef struct {
     slice_t *data, *tmp;
     uint32_t *counts;
-    size_t count, capacity, counts_cap;
+    size_t count, capacity, tmp_cap, counts_cap;
 } slice_buf_t;
 typedef struct {
     uint8_t cx, cz, zoom, rot;
@@ -353,9 +353,6 @@ static bool add_slice(const scene_t *s, slice_t slice)
         slice_t *p = realloc(buf->data, cap * sizeof(*p));
         if (!p) return false;
         buf->data = p; buf->capacity = cap;
-        slice_t *tmp = realloc(buf->tmp, cap * sizeof(*tmp));
-        if (!tmp) free(buf->tmp);
-        buf->tmp = tmp;
     }
     buf->data[buf->count++] = slice;
     return true;
@@ -368,7 +365,7 @@ static int slice_cmp(const void *a, const void *b)
 }
 static bool count_sort_slices(slice_buf_t *buf)
 {
-    if (!buf->tmp || buf->count > UINT32_MAX) return false;
+    if (buf->count > UINT32_MAX) return false;
     int min_d = buf->data[0].depth, max_d = min_d;
     for (size_t i = 1; i < buf->count; ++i) {
         int d = buf->data[i].depth;
@@ -377,6 +374,12 @@ static bool count_sort_slices(slice_buf_t *buf)
     }
     int64_t depth_range = (int64_t)max_d - (int64_t)min_d + 1;
     if (depth_range > 8192) return false;
+    if (buf->tmp_cap < buf->count) {
+        slice_t *tmp = realloc(buf->tmp, buf->capacity * sizeof(*tmp));
+        if (!tmp) return false;
+        buf->tmp = tmp;
+        buf->tmp_cap = buf->capacity;
+    }
     size_t range = (size_t)depth_range;
     if (buf->counts_cap < range) {
         uint32_t *counts = realloc(buf->counts, range * sizeof(*counts));
@@ -401,6 +404,9 @@ static bool count_sort_slices(slice_buf_t *buf)
     slice_t *old = buf->data;
     buf->data = buf->tmp;
     buf->tmp = old;
+    size_t old_cap = buf->capacity;
+    buf->capacity = buf->tmp_cap;
+    buf->tmp_cap = old_cap;
     return true;
 }
 static void resolve_road_display(const sc3k_city_state_t *city, int wx, int wz, int n,
@@ -507,7 +513,7 @@ static bool render_region(scene_t *s, int x0, int z0, int x1, int z1)
             if (fb_occ) {
                 const sc3k_sprite_t *fb_sp = sc3k_assets_get_occupant_sprite(ctx->assets, fb_occ,
                     (uint8_t)s->zoom, (uint8_t)((fb_rot + (unsigned)s->rot) & 3u));
-                if (fb_sp && fb_sp->rgba) { draw_occ = fb_occ; draw_rot = fb_rot; sp = fb_sp; }
+                if (fb_sp && fb_sp->rgba) { draw_occ = fb_occ; sp = fb_sp; }
             }
         }
         if (!sp || !sp->rgba) continue;
@@ -1114,7 +1120,7 @@ static float sample_terrain_height(const sc3k_city_state_t *city, float wx, floa
 static scene_t camera_scene(const sc3k_city_state_t *city, const sc3k_viewport_cam_t *cam,
                             rect_t clip, int n, float water_level)
 {
-    int zoom = clampi(cam->zoom, 0, 4), rot = cam->rot % 4;
+    int zoom = clampi(cam->zoom, 0, 4), rot = ((int)cam->rot % 4 + 4) % 4;
     scene_t s = {.city = city, .clip = clip, .n = n, .zoom = zoom, .rot = rot};
     s.hw = 4 << zoom; s.hh = 2 << zoom;
     s.step = zoom >= 2 ? (float)(1 << (zoom - 1)) : zoom == 1 ? 1.5f : 0.75f;
@@ -1181,6 +1187,8 @@ bool sc3k_render_screen_to_tile(const sc3k_render_ctx_t *ctx, const sc3k_city_st
         int dx0 = b.x0 ? b.x0 - 1 : 0, dy0 = b.y0 ? b.y0 - 1 : 0;
         int dx1 = ui->split_layout == SC3K_SPLIT_VERTICAL ? b.x0 + 1 : b.x1;
         int dy1 = ui->split_layout == SC3K_SPLIT_HORIZONTAL ? b.y0 + 1 : b.y1;
+        dx1 = clampi(dx1, 0, ctx->fb_width);
+        dy1 = clampi(dy1, 0, ctx->fb_height);
         if (screen_x >= dx0 && screen_x < dx1 && screen_y >= dy0 && screen_y < dy1)
             return false;
     }
@@ -1368,6 +1376,8 @@ bool sc3k_render_frame(sc3k_render_ctx_t *ctx, const sc3k_city_state_t *city, co
         int x0 = b.x0 ? b.x0 - 1 : 0, y0 = b.y0 ? b.y0 - 1 : 0;
         int x1 = ui->split_layout == SC3K_SPLIT_VERTICAL ? b.x0 + 1 : b.x1;
         int y1 = ui->split_layout == SC3K_SPLIT_HORIZONTAL ? b.y0 + 1 : b.y1;
+        x1 = clampi(x1, 0, ctx->fb_width);
+        y1 = clampi(y1, 0, ctx->fb_height);
         for (int y = y0; y < y1; ++y) for (int x = x0; x < x1; ++x)
             ctx->framebuffer[(size_t)y * ctx->fb_width + x] = 0xff685850u;
     } else if (!viewport(ctx, city, ui, 0, a, n)) return false;

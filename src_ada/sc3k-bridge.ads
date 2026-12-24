@@ -18,6 +18,11 @@ package SC3K.Bridge is
       Cmd : access constant Tool_Command) return Integer_64
      with Export, Convention => C, External_Name => "sc3k_sim_apply_command";
 
+   procedure Embed_Classic_To_1024_C
+     (State : access City_State; Meta : access World_Meta; Orig_Size : Word_Val)
+     with Export, Convention => C,
+       External_Name => "sc3k_cadastral_embed_256_to_1024";
+
    function Cadastral_Quote_Price
      (State : access constant City_State; Player_Slot, CY, CX : Byte_Val)
       return Integer_64

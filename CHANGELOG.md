@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.2.4
+
+Five rounds of bug-hunt hardening (`69ec198`, `44a08ac`, `d91f420`).
+
+- Ada simulation and bridge validate district bounds before traversal, unregister civic stations on building overwrite (`Cmd_Kind` `1`, `4`, `6`, and `8` subtype `4`), and shift civic stations safely and transit stops correctly during `256→1024` embeds. Flood fill fails closed above 4096 tiles, and trunk checks mask bit `0x20`.
+- Blueprint road costs are rotation-invariant, and non-ghost placement resets `Wealth_Tier` and `Ghost_Blueprint`. Trade cancellation verifies both parties and transfers only the stored penalty. Undo preserves dirty flags on tick or sequence mismatch. Double-buffered `Cached_Meta`, `Traffic`, and `Transit` snapshots allocate no memory.
+- Input and platform fixes enforce the gamepad `block_ui_mutate` guard, allow gamepad dismissal of Tile Query, prevent SDL3 touch coordinate double-scaling, handle `SDL_EVENT_RENDER_DEVICE_RESET` and `SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED`, accumulate fractional wheel input, retain the active splitscreen edge-pan viewport, and track drag device ownership.
+- The C client decouples `sc3k_net_queue_trade` while preserving creation order, rejects `--bench-m6 --load-city`, flushes and renders before screenshots, and saves BIN/TOML blueprints atomically.
+- Render and UI fixes clamp the splitscreen divider to framebuffer bounds even at `1×1`, normalize rotation, protect the minimap with a mutex, and key the population cache by stable identity. Minimap buttons are hit-tested in reverse draw order, `BACK` prioritizes modals, Tile Query leaves room for its OK button, and `radial[4][7]` exactly matches `src_c/input_unified.c`.
+- Lockstep networking packs client `TURN_INPUT` messages within a 1200 B UDP payload budget and treats `EMSGSIZE` as non-retryable via `transport_failed`. It removes `SO_REUSEADDR`, gates joins and wait-peers on session `ticks_committed`, pre-validates provisional `ACT_ATTACH` commands and accepts or rejects them at commit, and expires peers after 10 s at the turn barrier with a disconnect ACK and same-endpoint slot reclaim.
+- Archives and codecs enforce strict IXF/BMP/XA/RefPack validation. The `.sc3` loader detects early zone grids and 24-byte network summaries in saves including `Roadless Paradise.sc3` and `TUTORIAL.SC3`. GCC `-fanalyzer` and Clang `--analyze` reported zero warnings.
+- Verification passed 19/19 `ctest` tests, 15/15 retail cities, loopback multiplayer, and 27,400+ ASan+UBSan+LSan fuzz cases. `qemu-aarch64` reported `GATE M1 PASS`, and the bit-identical determinism SHA-256 remained unchanged.
+
 ## v0.2.3
 
 - Adaptive VSync (`SDL_SetRenderVSync` with `--vsync 0|1`), `SDL_LockTexture` presentation, `SDL_SCALEMODE_NEAREST`, HiDPI pixel-exact window sizing (`SDL_GetWindowSizeInPixels` and `SDL_ConvertEventToRenderCoordinates`), and smart 120 Hz fallback frame pacing when hardware VSync is unavailable.

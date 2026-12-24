@@ -285,12 +285,6 @@ package body SC3K.Cadastral is
       Refresh_Halo_Rings (State);
    end Embed_Classic_To_1024;
 
-   procedure Embed_Classic_To_1024_C
-     (State : access City_State; Meta : access World_Meta; Orig_Size : Word_Val) is
-   begin
-      Embed_Classic_To_1024 (State.all, Meta.all, Orig_Size);
-   end Embed_Classic_To_1024_C;
-
    function Owned (State : City_State; Player : Byte_Val; Y, X : Integer)
       return Boolean is
    begin

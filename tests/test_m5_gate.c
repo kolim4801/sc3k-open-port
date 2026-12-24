@@ -345,6 +345,154 @@ cleanup:
     sc3k_net_destroy(host);
 }
 
+static void test_round1_net_and_trade_regressions(void)
+{
+    init_two_players();
+    sc3k_player_attach_req_t req = {.joining_player_slot = 2, .target_neighbor_slot = 0,
+        .attach_direction = SC3K_ATTACH_WEST, .initial_span_chunks = 1};
+    CHECK(sc3k_cadastral_attach_player(&state_a, &meta_a, &req));
+    CHECK(command(&state_a, 0, SC3K_CMD_BUILD_LINE, 1, 575, 460, 575, 460) >= 0);
+    CHECK(command(&state_a, 1, SC3K_CMD_BUILD_LINE, 1, 576, 460, 576, 460) >= 0);
+    CHECK((sc3k_border_check_links(&state_a, 0, 1) & SC3K_PIPE_ROAD) != 0);
+    sc3k_trade_contract_t deal = {.contract_id = 42, .seller_player = 0, .buyer_player = 1,
+        .required_pipe_mask = SC3K_PIPE_ROAD, .resource_type = 3,
+        .stance = SC3K_DEAL_STANDARD_TRADE, .max_units_per_month = 10,
+        .cancellation_penalty = 250};
+    CHECK(sc3k_trade_upsert_contract(&meta_a, &state_a, &deal));
+    int64_t seller = meta_a.players[0].treasury_simoleons;
+    int64_t buyer = meta_a.players[1].treasury_simoleons;
+    int64_t third = meta_a.players[2].treasury_simoleons;
+    deal.max_units_per_month = 0;
+    deal.seller_player = 2;
+    CHECK(!sc3k_trade_upsert_contract(&meta_a, &state_a, &deal));
+    deal.seller_player = 0;
+    deal.buyer_player = 2;
+    CHECK(!sc3k_trade_upsert_contract(&meta_a, &state_a, &deal));
+    CHECK(meta_a.players[0].treasury_simoleons == seller);
+    CHECK(meta_a.players[1].treasury_simoleons == buyer);
+    deal.buyer_player = 1;
+    deal.cancellation_penalty = 99999;
+    CHECK(sc3k_trade_upsert_contract(&meta_a, &state_a, &deal));
+    CHECK(meta_a.players[0].treasury_simoleons == seller - 250);
+    CHECK(meta_a.players[1].treasury_simoleons == buyer + 250);
+    CHECK(meta_a.players[2].treasury_simoleons == third);
+
+    const uint64_t seed = 0xCAFE5555ULL;
+    sc3k_city_state_t *cur[] = {&net_states[0][0], &net_states[1][0]};
+    sc3k_city_state_t *alt[] = {&net_states[0][1], &net_states[1][1]};
+    sc3k_sim_init(cur[0], &net_metas[0], seed, SC3K_RULESET_HYBRID_SC3500);
+    sc3k_net_ctx_t *host = sc3k_net_create_host(0, 4, 0);
+    CHECK(host != NULL);
+    if (!host) return;
+    sc3k_net_configure_host(host, 0, false);
+    req = (sc3k_player_attach_req_t){.joining_player_slot = 1, .target_neighbor_slot = 0,
+        .attach_direction = SC3K_ATTACH_CUSTOM, .anchor_chunk_x = 7, .anchor_chunk_y = 7,
+        .initial_span_chunks = 1};
+    CHECK(!sc3k_cadastral_attach_player(cur[0], &net_metas[0], &req));
+    sc3k_net_ctx_t *client = sc3k_net_create_client("127.0.0.1", sc3k_net_bound_port(host), &req, 0);
+    CHECK(client != NULL);
+    if (client) {
+        sc3k_net_stats_t host_stats = {0}, client_stats = {0};
+        for (int i = 0; i < 8; ++i) {
+            sc3k_net_step_buffers(host, &cur[0], &alt[0], &net_metas[0]);
+            sc3k_net_step_buffers(client, &cur[1], &alt[1], &net_metas[1]);
+            sc3k_net_get_stats(host, &host_stats);
+            sc3k_net_get_stats(client, &client_stats);
+            CHECK(!client_stats.connected);
+            CHECK(host_stats.peer_count == 0);
+        }
+        CHECK(client_stats.bytes_recv > 0);
+        CHECK(host_stats.ticks_committed > 0);
+    }
+    sc3k_net_destroy(client);
+    sc3k_net_destroy(host);
+
+    for (int i = 0; i < 2; ++i) {
+        cur[i] = &net_states[i][0];
+        alt[i] = &net_states[i][1];
+    }
+    sc3k_sim_init(cur[0], &net_metas[0], seed, SC3K_RULESET_HYBRID_SC3500);
+    host = sc3k_net_create_host(0, 4, 1);
+    CHECK(host != NULL);
+    if (!host) return;
+    sc3k_net_configure_host(host, 1, false);
+    req.attach_direction = SC3K_ATTACH_EAST;
+    client = sc3k_net_create_client("127.0.0.1", sc3k_net_bound_port(host), &req, 1);
+    CHECK(client != NULL);
+    if (!client) {
+        sc3k_net_destroy(host);
+        return;
+    }
+
+    enum { line_count = 20 };
+    _Static_assert(line_count * (10 + 4 * SC3K_MAX_LINE_STOPS) > 1200,
+                   "Transit actions must exceed the UDP packet cap");
+    sc3k_transit_line_t line = {.stop_count = SC3K_MAX_LINE_STOPS,
+        .headway_budget_pct = 100, .owner_player = 1, .line_color_rgba = 0xffff8833u};
+    for (int i = 0; i < SC3K_MAX_LINE_STOPS; ++i) {
+        line.stop_x[i] = 576 + i;
+        line.stop_y[i] = 460;
+    }
+    sc3k_net_stats_t host_stats = {0}, client_stats = {0};
+    bool queued = false;
+    for (int i = 0; i < 3000; ++i) {
+        bool advanced = sc3k_net_step_buffers(host, &cur[0], &alt[0], &net_metas[0]);
+        advanced |= sc3k_net_step_buffers(client, &cur[1], &alt[1], &net_metas[1]);
+        sc3k_net_get_stats(host, &host_stats);
+        sc3k_net_get_stats(client, &client_stats);
+        if (!queued && client_stats.connected) {
+            for (int j = 0; j < line_count; ++j)
+                CHECK(sc3k_net_queue_transit(client, j % SC3K_MAX_TRANSIT_LINES, &line));
+            queued = true;
+        }
+        if (sc3k_net_committed_seq(client) == line_count &&
+            host_stats.ticks_committed == client_stats.ticks_committed) break;
+        if (!advanced) nanosleep(&(struct timespec){.tv_nsec = 100000}, NULL);
+    }
+    CHECK(client_stats.connected && client_stats.assigned_slot == 1);
+    CHECK(sc3k_net_committed_seq(client) == line_count);
+    CHECK(host_stats.ticks_committed == client_stats.ticks_committed);
+    CHECK(host_stats.desync_count == 0 && client_stats.desync_count == 0);
+    for (int i = 0; i < line_count; ++i) {
+        const sc3k_transit_line_t *committed = &net_metas[0].transit_lines[i % SC3K_MAX_TRANSIT_LINES];
+        CHECK(committed->stop_count == SC3K_MAX_LINE_STOPS && committed->owner_player == 1);
+    }
+    if (client_stats.connected) {
+        CHECK(sc3k_sim_hash_state(cur[0], &net_metas[0]) == sc3k_sim_hash_state(cur[1], &net_metas[1]));
+    }
+    sc3k_net_destroy(client);
+    sc3k_net_destroy(host);
+
+    for (int i = 0; i < 2; ++i) {
+        cur[i] = &net_states[i][0];
+        alt[i] = &net_states[i][1];
+    }
+    sc3k_sim_init(cur[0], &net_metas[0], seed, SC3K_RULESET_HYBRID_SC3500);
+    host = sc3k_net_create_host(0, 4, 1);
+    CHECK(host != NULL);
+    if (!host) return;
+    sc3k_net_configure_host(host, 1, false);
+    req = (sc3k_player_attach_req_t){.joining_player_slot = 1, .target_neighbor_slot = 0,
+        .attach_direction = 99, .initial_span_chunks = 1};
+    client = sc3k_net_create_client("127.0.0.1", sc3k_net_bound_port(host), &req, 1);
+    CHECK(client != NULL);
+    if (client) {
+        sc3k_net_stats_t stats[2] = {0};
+        for (int i = 0; i < 50; ++i) {
+            sc3k_net_step_buffers(host, &cur[0], &alt[0], &net_metas[0]);
+            sc3k_net_step_buffers(client, &cur[1], &alt[1], &net_metas[1]);
+            sc3k_net_get_stats(host, &stats[0]);
+            sc3k_net_get_stats(client, &stats[1]);
+            nanosleep(&(struct timespec){.tv_nsec = 100000}, NULL);
+        }
+        CHECK(stats[0].ticks_committed == 0);
+        CHECK(stats[0].peer_count == 0);
+        CHECK(!stats[1].connected);
+    }
+    sc3k_net_destroy(client);
+    sc3k_net_destroy(host);
+}
+
 int main(void)
 {
     adainit();
@@ -353,6 +501,7 @@ int main(void)
     test_physical_trade_and_breakers();
     test_splitscreen_and_remote_cursors();
     test_loopback_udp_lockstep();
+    test_round1_net_and_trade_regressions();
     adafinal();
     if (failures) { fprintf(stderr, "M5 gate: %d failure(s)\n", failures); return 1; }
     puts("GATE M5 PASS");

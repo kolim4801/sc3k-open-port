@@ -6,6 +6,7 @@ package SC3K.Civic is
    Max_Civic_Buildings : constant := 256;
 
    procedure Reset_All;
+   procedure Shift_All (Offset : Natural);
    procedure Register_Station
      (X, Y : Tile_Coord; Owner : Byte_Val; Building_ID : Word_Val);
    procedure Unregister_Station (X, Y : Tile_Coord);

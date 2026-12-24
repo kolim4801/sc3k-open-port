@@ -2,6 +2,7 @@ with SC3K.Districts;
 with SC3K.Parallel;
 with System;
 with System.Address_To_Access_Conversions;
+with System.Atomic_Operations.Exchange;
 with System.Storage_Elements; use System.Storage_Elements;
 
 package body SC3K.Traffic is
@@ -66,8 +67,21 @@ package body SC3K.Traffic is
    Border_Conn : array (Chunk_Index, Direction) of Boolean;
    Chunk_Samples : array (Chunk_Index) of Samples;
    Chunk_Sample_Cnt : array (Chunk_Index) of Natural range 0 .. 8;
-   Global_Routes : array (Chunk_Index) of Types.Route_Segment;
-   Global_Count : Natural range 0 .. 256 := 0;
+   type Route_Array is array (Chunk_Index) of Types.Route_Segment;
+   type Route_Snapshot is record
+      Routes : Route_Array;
+      Count  : Natural range 0 .. 256 := 0;
+   end record;
+   subtype Slot_Index is Natural range 0 .. 1;
+   Published_Routes : array (Slot_Index) of Route_Snapshot;
+   Active_Slot : Slot_Index := 0 with Atomic;
+   type Slot_Lock is new Unsigned_32 with Atomic;
+   Slot_Locks : array (Slot_Index) of aliased Slot_Lock := (others => 0);
+   package Slot_Exchange is new System.Atomic_Operations.Exchange (Slot_Lock);
+   procedure Cpu_Relax
+     with Import, Convention => C, External_Name => "sc3k_cpu_relax_c";
+   procedure Memory_Barrier
+     with Import, Convention => Intrinsic, External_Name => "__sync_synchronize";
    Active_Commuters : Unsigned_64 := 0;
    type Worker_Context is record
       Prev_Address, Next_Address : System.Address;
@@ -78,6 +92,48 @@ package body SC3K.Traffic is
    Route_Stride : constant Storage_Offset :=
      Types.Route_Segment'Object_Size / System.Storage_Unit;
 
+   function Lock_Route_Slot (For_Write : Boolean) return Slot_Index is
+      Current, Slot : Slot_Index;
+   begin
+      loop
+         Current := Active_Slot;
+         Slot := (if For_Write then 1 - Current else Current);
+         if Slot_Exchange.Atomic_Exchange (Slot_Locks (Slot), 1) = 0 then
+            --  A publish may have switched the active slot while we pinned it.
+            if Current = Active_Slot then
+               return Slot;
+            end if;
+            Slot_Locks (Slot) := 0;
+         end if;
+         Cpu_Relax;
+      end loop;
+   end Lock_Route_Slot;
+
+   procedure Publish_Routes (Active_Count : Natural) is
+      Slot : constant Slot_Index := Lock_Route_Slot (For_Write => True);
+      Snapshot : Route_Snapshot renames Published_Routes (Slot);
+   begin
+      Snapshot.Count := 0;
+      for I in 0 .. Active_Count - 1 loop
+         declare
+            C : constant Chunk_Index := Active_Queue (I);
+         begin
+            for S in 1 .. Chunk_Sample_Cnt (C) loop
+               exit when Snapshot.Count = Snapshot.Routes'Length;
+               Snapshot.Routes (Snapshot.Count) := Chunk_Samples (C) (S - 1);
+               Snapshot.Count := Snapshot.Count + 1;
+            end loop;
+         end;
+      end loop;
+      Memory_Barrier;
+      Active_Slot := Slot;
+      Slot_Locks (Slot) := 0;
+   exception
+      when others =>
+         Slot_Locks (Slot) := 0;
+         raise;
+   end Publish_Routes;
+
    function Road (State : Types.City_State; Y, X : Natural) return Boolean is
      ((State.Road_Flags (Tile_Coord (Y), Tile_Coord (X)) and Road_Mask) /= 0);
 
@@ -85,10 +141,10 @@ package body SC3K.Traffic is
    begin
       Chunk_HPA_Valid := (others => False);
       Chunk_Window_Routes := (others => (others => 0));
-      Global_Count := 0;
       Active_Commuters := 0;
       Cached_Meta_Addr := System.Null_Address;
       Last_Tick := Unsigned_64'Last;
+      Publish_Routes (0);
    end Reset_Cache;
 
    function Connected (State : Types.City_State; Meta : Types.World_Meta; C, N : Natural) return Boolean is
@@ -289,7 +345,6 @@ package body SC3K.Traffic is
          Cached_World_Seed := Meta.Global_Seed;
       end if;
       Last_Tick := Meta.Current_Tick;
-      Global_Count := 0;
       Border_Conn := (others => (others => False));
       for C in Chunk_Index loop
          if C / 16 * 64 < Size and then C mod 16 * 64 < Size
@@ -338,6 +393,7 @@ package body SC3K.Traffic is
       end loop;
       if Active_Count = 0 then
          Active_Commuters := 0;
+         Publish_Routes (0);
          return;
       end if;
       All_Allow_Heavy := True;
@@ -355,11 +411,6 @@ package body SC3K.Traffic is
          begin
             for T in 0 .. 15 loop
                Total := Total + Unsigned_64 (Chunk_Window_Routes (C, T));
-            end loop;
-            for S in 1 .. Chunk_Sample_Cnt (C) loop
-               exit when Global_Count = 256;
-               Global_Routes (Global_Count) := Chunk_Samples (C) (S - 1);
-               Global_Count := Global_Count + 1;
             end loop;
          end;
       end loop;
@@ -392,6 +443,7 @@ package body SC3K.Traffic is
             end loop;
          end;
       end loop;
+      Publish_Routes (Active_Count);
    end Step_Traffic;
 
    function Active_Commuter_Count return Unsigned_64 is (Active_Commuters);
@@ -407,19 +459,29 @@ package body SC3K.Traffic is
       if Out_Buf = null or else Max_Segments = 0 or else X >= Size or else Y >= Size then
          return 0;
       end if;
-      for I in 1 .. Global_Count loop
-         declare
-            S : Types.Route_Segment renames Global_Routes (I - 1);
-            Distance_X : constant Integer := Integer'Max (0, Integer'Max (Integer (Word_Val'Min (S.From_X, S.To_X)) - Integer (X), Integer (X) - Integer (Word_Val'Max (S.From_X, S.To_X))));
-            Distance_Y : constant Integer := Integer'Max (0, Integer'Max (Integer (Word_Val'Min (S.From_Y, S.To_Y)) - Integer (Y), Integer (Y) - Integer (Word_Val'Max (S.From_Y, S.To_Y))));
-         begin
-            if Distance_X + Distance_Y <= 1 then
-               Route_Pointers.To_Pointer (Out_Buf.all'Address + Storage_Offset (Written) * Route_Stride).all := S;
-               Written := Written + 1;
-               exit when Written = Max_Segments;
-            end if;
-         end;
-      end loop;
+      declare
+         Slot : constant Slot_Index := Lock_Route_Slot (For_Write => False);
+         Snapshot : Route_Snapshot renames Published_Routes (Slot);
+      begin
+         for I in 1 .. Snapshot.Count loop
+            declare
+               S : Types.Route_Segment renames Snapshot.Routes (I - 1);
+               Distance_X : constant Integer := Integer'Max (0, Integer'Max (Integer (Word_Val'Min (S.From_X, S.To_X)) - Integer (X), Integer (X) - Integer (Word_Val'Max (S.From_X, S.To_X))));
+               Distance_Y : constant Integer := Integer'Max (0, Integer'Max (Integer (Word_Val'Min (S.From_Y, S.To_Y)) - Integer (Y), Integer (Y) - Integer (Word_Val'Max (S.From_Y, S.To_Y))));
+            begin
+               if Distance_X + Distance_Y <= 1 then
+                  Route_Pointers.To_Pointer (Out_Buf.all'Address + Storage_Offset (Written) * Route_Stride).all := S;
+                  Written := Written + 1;
+                  exit when Written = Max_Segments;
+               end if;
+            end;
+         end loop;
+         Slot_Locks (Slot) := 0;
+      exception
+         when others =>
+            Slot_Locks (Slot) := 0;
+            raise;
+      end;
       return Written;
    end Query_Tile_Routes;
 end SC3K.Traffic;

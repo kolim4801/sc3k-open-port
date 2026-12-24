@@ -248,6 +248,18 @@ static bool decode_rows(const uint8_t *data, size_t len, sc3k_sprite_t *s)
     return true;
 }
 
+static bool decode_dat_pixels(const uint8_t *data, size_t len, sc3k_sprite_t *sprite)
+{
+    if (sprite->format != 0x003)
+        return decode_rows(data, len, sprite);
+    const size_t count = (size_t)sprite->width * sprite->height;
+    if (len != count)
+        return false;
+    for (size_t i = 0; i < count; ++i)
+        sprite->rgba[i] = data[i] * 0x01010101u;
+    return true;
+}
+
 bool sc3k_decode_sprite_blob(const uint8_t *blob, size_t blob_len, sc3k_sprite_t *out)
 {
     if (!out)
@@ -278,18 +290,15 @@ bool sc3k_decode_sprite_blob(const uint8_t *blob, size_t blob_len, sc3k_sprite_t
             return false;
 
         const uint8_t *src = blob + 24;
-        if (refpack_header(src, src_len)) {
-            size_t used = 0;
-            if (!sc3k_refpack_decompress(src, src_len, unpacked, expected, &used) ||
-                used != expected) {
+        size_t used = 0;
+        if (!(refpack_header(src, src_len) &&
+              sc3k_refpack_decompress(src, src_len, unpacked, expected, &used) &&
+              used == expected)) {
+            if (src_len != expected) {
                 free(unpacked);
                 return false;
             }
-        } else if (src_len == expected) {
             memcpy(unpacked, src, expected);
-        } else {
-            free(unpacked);
-            return false;
         }
 
         sprite.rgba = malloc(count * sizeof *sprite.rgba);
@@ -323,40 +332,31 @@ bool sc3k_decode_sprite_blob(const uint8_t *blob, size_t blob_len, sc3k_sprite_t
     const size_t count = (size_t)w * h;
     const size_t cap = fmt == 0x003 ? count : 16 + 8u * h + 2 * count;
     const uint8_t *data = blob + 20;
-    uint8_t *unpacked = NULL;
     const bool refpack = refpack_header(data, len);
     const bool raw = fmt == 0x003 ? len == count :
         len >= 16 && le16(data + 4) && le16(data + 4) <= w &&
         le16(data + 6) && le16(data + 6) <= h && (!le32(data) || le32(data) == len);
-    if (refpack || !raw) {
-        unpacked = malloc(cap);
-        if (!unpacked)
-            return false;
-        size_t used = 0;
-        const bool ok = refpack
-            ? sc3k_refpack_decompress(data, len, unpacked, cap, &used)
-            : sc3k_minilzo_decompress(data, len, unpacked, cap, &used);
-        if (!ok) {
-            free(unpacked);
-            return false;
-        }
-        data = unpacked;
-        len = used;
-    }
-
     sc3k_sprite_t sprite = {.width = w, .height = h, .format = fmt};
     sprite.rgba = calloc(count, sizeof *sprite.rgba);
-    bool ok = sprite.rgba != NULL;
-    if (ok && fmt == 0x003) {
-        ok = len == count;
-        if (ok) {
-            for (size_t i = 0; i < count; ++i)
-                sprite.rgba[i] = data[i] * 0x01010101u;
+    if (!sprite.rgba)
+        return false;
+    bool ok = false;
+    if (refpack || !raw) {
+        uint8_t *unpacked = malloc(cap);
+        if (unpacked) {
+            size_t used = 0;
+            const bool decompressed = refpack
+                ? sc3k_refpack_decompress(data, len, unpacked, cap, &used)
+                : sc3k_minilzo_decompress(data, len, unpacked, cap, &used);
+            ok = decompressed && decode_dat_pixels(unpacked, used, &sprite);
+            free(unpacked);
         }
-    } else if (ok) {
-        ok = decode_rows(data, len, &sprite);
     }
-    free(unpacked);
+    if (!ok && raw) {
+        if (refpack)
+            memset(sprite.rgba, 0, count * sizeof *sprite.rgba);
+        ok = decode_dat_pixels(data, len, &sprite);
+    }
     if (!ok) {
         free(sprite.rgba);
         return false;

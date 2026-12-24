@@ -168,16 +168,17 @@ package body SC3K.Trade is
       end if;
 
       if Deal.Max_Units_Per_Month = 0 then
-         if Meta.Contracts (Slot).Contract_ID = 0 then
-            return False;
-         end if;
          declare
-            Stored_Penalty : constant Integer_32 := Meta.Contracts (Slot).Cancellation_Penalty;
-            Penalty : constant Integer_32 :=
-              (if Stored_Penalty > 0 then Stored_Penalty else Deal.Cancellation_Penalty);
+            Stored : Trade_Contract renames Meta.Contracts (Slot);
          begin
-            if Penalty > 0 then
-               Transfer (Meta, Deal.Seller_Player, Deal.Buyer_Player, Integer_64 (Penalty));
+            if Stored.Contract_ID = 0 or else Deal.Seller_Player /= Stored.Seller_Player
+              or else Deal.Buyer_Player /= Stored.Buyer_Player
+            then
+               return False;
+            end if;
+            if Stored.Cancellation_Penalty > 0 then
+               Transfer (Meta, Stored.Seller_Player, Stored.Buyer_Player,
+                         Integer_64 (Stored.Cancellation_Penalty));
             end if;
          end;
          Meta.Contracts (Slot) := (0, 0, 0, 0, 0, 0, 0, 0, 0, 0);

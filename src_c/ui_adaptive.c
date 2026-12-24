@@ -1,6 +1,7 @@
 #include "sc3k_internal.h"
 
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -9,6 +10,27 @@
 
 static _Atomic uint64_t mm_revision = 0;
 void sc3k_ui_invalidate_minimap(void) { atomic_fetch_add_explicit(&mm_revision, 1u, memory_order_relaxed); }
+
+/* Cache identity is kept here because the UI state only stores the value and month. */
+static pthread_mutex_t population_mutex = PTHREAD_MUTEX_INITIALIZER;
+static const sc3k_ui_state_t *population_ui;
+static uint64_t population_seed;
+static int64_t population_info_pop;
+static int64_t population_initial_sim_pop;
+static uint32_t population_year, population_doy;
+static char population_name[sizeof(((sc3k_ui_state_t *)0)->city_info.city_name)];
+
+/* Caller holds population_mutex. */
+static bool population_identity_matches(const sc3k_ui_state_t *ui, uint64_t seed)
+{
+    return ui == population_ui && seed == population_seed &&
+        population_info_pop == (ui->city_info.valid ? ui->city_info.population : 0) &&
+        population_initial_sim_pop == (ui->city_info.valid ? ui->city_info.initial_sim_pop : 0) &&
+        population_year == (ui->city_info.valid ? ui->city_info.year : 0) &&
+        population_doy == (ui->city_info.valid ? ui->city_info.day_of_year : 0) &&
+        strncmp(population_name, ui->city_info.valid ? ui->city_info.city_name : "",
+                sizeof(population_name)) == 0;
+}
 
 static int clamp_int(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 static int wrap(int v, int n) { v %= n; return v < 0 ? v + n : v; }
@@ -57,6 +79,19 @@ void sc3k_ui_init_state(sc3k_ui_state_t *ui, sc3k_world_meta_t *meta, int w, int
     ui->ctrl.transit_draft.headway_budget_pct = 100;
     ui->ctrl.trade_draft.max_units_per_month = 100;
     ui->ctrl.trade_draft.price_per_unit = 10;
+    pthread_mutex_lock(&population_mutex);
+    ui->display_population = 0;
+    ui->display_population_month = 0;
+    ui->display_population_valid = false;
+    if (population_ui == ui) {
+        population_ui = NULL;
+        population_seed = 0;
+        population_info_pop = 0;
+        population_initial_sim_pop = 0;
+        population_year = population_doy = 0;
+        population_name[0] = '\0';
+    }
+    pthread_mutex_unlock(&population_mutex);
     sc3k_ui_update_ticker(ui, NULL, meta, 0);
 }
 
@@ -590,13 +625,26 @@ bool sc3k_ui_handle_event(sc3k_ui_state_t *ui, sc3k_city_state_t *city, sc3k_wor
         adjust_item(ui, city, meta, c->focus_index, ev->kind == SC3K_UI_EV_NAV_LEFT ? -1 : 1); return true;
     case SC3K_UI_EV_BACK:
         if (c->radial_open) c->radial_open = false;
+        else if (c->menu_open) c->menu_open = false;
         else if (c->active_drawer >= 0) c->active_drawer = -1;
-        else c->menu_open = false;
         return true;
     case SC3K_UI_EV_RADIAL_TOGGLE: c->radial_open = !c->radial_open; return true;
     case SC3K_UI_EV_RADIAL_PICK:
         c->radial_cat = (uint8_t)ev->x; c->radial_item = (uint8_t)ev->y;
-        if (out) { memset(out, 0, sizeof(*out)); out->player_slot = (uint8_t)player_index(ui); out->cmd_kind = ev->x == 0 ? SC3K_CMD_BUILD_LINE : SC3K_CMD_PAINT_RECT; out->tool_subtype = 1; }
+        if (out) {
+            static const struct { uint8_t kind; uint16_t subtype; } radial[4][7] = {
+                {{1,1},{1,2},{1,4},{1,101},{1,102},{1,103},{1,8}},
+                {{2,1},{2,2},{2,3},{2,4},{2,5},{2,6},{3,1}},
+                {{4,0x3001},{4,0x3002},{4,0x3003},{4,0x3004},{4,0x3005},{4,0x3006},{5,1}},
+                {{7,0},{8,1},{8,2},{9,0},{6,0},{11,0},{0,0}}
+            };
+            memset(out, 0, sizeof(*out));
+            out->player_slot = (uint8_t)player_index(ui);
+            if (ev->x >= 0 && ev->x < 4 && ev->y >= 0 && ev->y < 7) {
+                out->cmd_kind = radial[ev->x][ev->y].kind;
+                out->tool_subtype = radial[ev->x][ev->y].subtype;
+            }
+        }
         if (ev->value) c->radial_open = false;
         return true;
     case SC3K_UI_EV_TOUCH_TAP: case SC3K_UI_EV_MOUSE_CLICK: {
@@ -628,22 +676,29 @@ bool sc3k_ui_handle_event(sc3k_ui_state_t *ui, sc3k_city_state_t *city, sc3k_wor
             }
             if (hit_drawer) return true;
         }
+        int map_button = -1;
+        for (int i = MAP_BUTTONS - 1; i >= 0; --i) {
+            if (hit(hl.map_buttons[i], ev->x, ev->y)) {
+                map_button = i;
+                break;
+            }
+        }
         if (hit(hl.dock_buttons[PAUSE_BTN], ev->x, ev->y)) ui->sim_paused = true;
         else if (hit(hl.dock_buttons[PLAY_BTN], ev->x, ev->y)) ui->sim_paused = false;
         else if (hit(hl.dock_buttons[SPEED_BTN], ev->x, ev->y)) { ui->sim_speed = (ui->sim_speed % 3u) + 1u; ui->sim_paused = false; }
         else if (hit(hl.dock_buttons[QUERY_BTN], ev->x, ev->y)) c->query_mode = !c->query_mode;
-        else if (hit(hl.map_buttons[ZOOM_IN], ev->x, ev->y)) ui->viewports[0].zoom = (uint8_t)clamp_int(ui->viewports[0].zoom + 1, 0, 4);
-        else if (hit(hl.map_buttons[ZOOM_OUT], ev->x, ev->y)) ui->viewports[0].zoom = (uint8_t)clamp_int(ui->viewports[0].zoom - 1, 0, 4);
-        else if (hit(hl.map_buttons[ROTATE_LEFT], ev->x, ev->y)) ui->viewports[0].rot = (uint8_t)((ui->viewports[0].rot + 3u) & 3u);
-        else if (hit(hl.map_buttons[ROTATE_RIGHT], ev->x, ev->y)) ui->viewports[0].rot = (uint8_t)((ui->viewports[0].rot + 1u) & 3u);
-        else if (hit(hl.map_buttons[LAYERS], ev->x, ev->y)) {
+        else if (map_button == ZOOM_IN) ui->viewports[0].zoom = (uint8_t)clamp_int(ui->viewports[0].zoom + 1, 0, 4);
+        else if (map_button == ZOOM_OUT) ui->viewports[0].zoom = (uint8_t)clamp_int(ui->viewports[0].zoom - 1, 0, 4);
+        else if (map_button == ROTATE_LEFT) ui->viewports[0].rot = (uint8_t)((ui->viewports[0].rot + 3u) & 3u);
+        else if (map_button == ROTATE_RIGHT) ui->viewports[0].rot = (uint8_t)((ui->viewports[0].rot + 1u) & 3u);
+        else if (map_button == LAYERS) {
             size_t preset = 0;
             while (preset + 1 < sizeof(overlay_presets) / sizeof(overlay_presets[0]) && overlay_presets[preset] != ui->viewports[0].overlay_mask) ++preset;
             ui->viewports[0].overlay_mask = overlay_presets[(preset + 1) % (sizeof(overlay_presets) / sizeof(overlay_presets[0]))];
         } else if (hit(hl.news, ev->x, ev->y)) { c->active_panel = SC3K_PANEL_TOOLS; c->menu_open = true; c->active_drawer = -1; return true; }
         else {
             int tx, tz;
-            if (minimap_tile(hl.map, ev->x, ev->y, map_size(meta), &tx, &tz)) {
+            if (minimap_tile(hl.map, ev->x, ev->y, map_size(meta ? meta : ui->world_meta), &tx, &tz)) {
                 ui->viewports[0].cam_x = (float)tx + 0.5f;
                 ui->viewports[0].cam_z = (float)tz + 0.5f;
             }
@@ -763,9 +818,12 @@ void sc3k_ui_update_ticker(sc3k_ui_state_t *ui, const sc3k_city_state_t *city, c
 {
     if (!ui) return;
     if (!meta) meta = ui->world_meta;
+    uint64_t seed = meta ? meta->global_seed : 0;
+    pthread_mutex_lock(&population_mutex);
     if (city) {
         uint16_t cur_month = meta ? meta->current_month_index : 0u;
         bool refresh_pop = !ui->display_population_valid || !meta ||
+                           !population_identity_matches(ui, seed) ||
                            meta->ruleset != SC3K_RULESET_CLASSIC_3000 ||
                            !ui->city_info.valid || meta->current_tick == 0u ||
                            cur_month != ui->display_population_month;
@@ -773,12 +831,24 @@ void sc3k_ui_update_ticker(sc3k_ui_state_t *ui, const sc3k_city_state_t *city, c
             ui->display_population = sc3k_display_population(&ui->city_info, city, meta);
             ui->display_population_valid = true;
             ui->display_population_month = cur_month;
+            population_ui = ui;
+            population_seed = seed;
+            population_info_pop = ui->city_info.valid ? ui->city_info.population : 0;
+            population_initial_sim_pop = ui->city_info.valid ? ui->city_info.initial_sim_pop : 0;
+            population_year = ui->city_info.valid ? ui->city_info.year : 0;
+            population_doy = ui->city_info.valid ? ui->city_info.day_of_year : 0;
+            if (ui->city_info.valid)
+                memcpy(population_name, ui->city_info.city_name, sizeof(population_name));
+            else
+                population_name[0] = '\0';
         }
     }
+    bool cached_population = ui->display_population_valid && (city || population_identity_matches(ui, seed));
+    int64_t pop = cached_population ? ui->display_population
+        : sc3k_display_population(&ui->city_info, city, meta);
+    pthread_mutex_unlock(&population_mutex);
     unsigned player = player_index(ui);
     int64_t treasury = meta ? meta->players[player].treasury_simoleons : INT64_C(0);
-    int64_t pop = ui->display_population_valid ? ui->display_population
-        : sc3k_display_population(&ui->city_info, city, meta);
     char pop_buf[32], funds_buf[32], date_buf[32];
     sc3k_format_i64_commas(pop, pop_buf, sizeof(pop_buf));
     sc3k_format_i64_commas(treasury, funds_buf, sizeof(funds_buf));
@@ -1004,7 +1074,7 @@ static void draw_centered_text(uint32_t *fb, int w, int h, sc3k_ui_rect_t r,
 static void draw_sidebar(uint32_t *fb,int w,int h,const sc3k_ui_state_t *ui,hud_layout_t hl)
 {
     uint32_t type=0x02f78c6du; int sh=hl.sidebar.h,px=hl.sidebar.x;
-    for(int y=0;y<sh;y++){uint32_t t=(uint32_t)(y*28/(sh?sh:1));uint32_t col=0xff000000u|((160u+t)<<16)|((178u+t)<<8)|160u;box(fb,w,h,px,y,hl.sidebar.w,1,col);}
+    for(int y=0;y<sh;y++){uint32_t t=(uint32_t)(((int64_t)y*28)/(sh?sh:1));uint32_t col=0xff000000u|((160u+t)<<16)|((178u+t)<<8)|160u;box(fb,w,h,px,y,hl.sidebar.w,1,col);}
     const sc3k_sprite_t *tile=ui_sprite(ui,0x01024768u,0x0000fffdu);
     if(tile)for(int y=0;y<sh;y+=64){int bh=sh-y<64?sh-y:64;int bw=hl.sidebar.w<96?hl.sidebar.w:96;blit_sprite_sub(fb,w,h,tile,0,16,bw,bh,px,y);}
     int panel_h=clamp_int(sh,0,417),panel_y=(sh-panel_h)/2;
@@ -1018,12 +1088,12 @@ static void draw_sidebar(uint32_t *fb,int w,int h,const sc3k_ui_state_t *ui,hud_
 static uint64_t minimap_sample_hash(const sc3k_city_state_t *city, int n)
 {
     uint64_t hash = UINT64_C(14695981039346656037);
-    int tiles = n * n;
-    int samples = tiles < 64 ? tiles : 64;
-    int steps = samples > 1 ? samples - 1 : 1;
-    for (int i = 0; i < samples; ++i) {
-        int tile = i * (tiles - 1) / steps;
-        int x = tile % n, z = tile / n;
+    int grid = n < 16 ? n : 16;
+    int samples = grid * grid;
+    int steps = grid > 1 ? grid - 1 : 1;
+    for (int i = 0; i <= samples; ++i) {
+        int x = i == samples ? n / 2 : (i % grid) * (n - 1) / steps;
+        int z = i == samples ? n / 2 : (i / grid) * (n - 1) / steps;
         uint16_t building = city->building_id[z][x];
         const uint8_t fields[] = {
             city->zone_type[z][x], city->road_flags[z][x],
@@ -1056,18 +1126,20 @@ static uint32_t minimap_color(const sc3k_city_state_t *city, int x, int z)
 static void draw_minimap(uint32_t *fb,int w,int h,const sc3k_city_state_t *city,const sc3k_ui_state_t *ui,hud_layout_t hl)
 {
     enum { MM_X = 13, MM_Y = 14, MM_W = 134, MM_H = 128 };
+    static pthread_mutex_t mm_mutex = PTHREAD_MUTEX_INITIALIZER;
     static int16_t mm_tx[MM_H][MM_W], mm_tz[MM_H][MM_W];
     static uint32_t mm_px[MM_H][MM_W];
     static int mm_n = 0;
     static bool mm_valid = false;
     static const void *mm_city = NULL;
     static uint64_t mm_tick = 0, mm_dirty[4] = {0}, mm_hash = 0;
-    static uint64_t mm_rev = 0;
+    static uint64_t mm_seed = 0, mm_rev = 0;
 
     if (w <= 0 || h <= 0) return;
     int mx=hl.map.x,my=hl.map.y;const uint32_t ids[]={0x22f96e32u,0x22f96e33u,0x22f96e34u};const int dx[]={0,72,0},dy[]={0,0,70},sw[]={72,88,160},sh[]={70,70,94};
     for(int i=0;i<3;i++){const sc3k_sprite_t *sp=ui_sprite(ui,0x02f78c6du,ids[i]);if(sp)blit_sprite_sub(fb,w,h,sp,0,0,sw[i],sh[i],mx+dx[i],my+dy[i]);else bevel_box(fb,w,h,(sc3k_ui_rect_t){mx+dx[i],my+dy[i],sw[i],sh[i]},0xfffcb2a0u,0xffffe4dcu,0xffb05244u);}
     int n=map_size(ui->world_meta);
+    pthread_mutex_lock(&mm_mutex);
     if (n != mm_n) {
         sc3k_ui_rect_t map = {0, 0, hl.map.w, hl.map.h};
         for (int y = 0; y < MM_H; ++y) {
@@ -1084,8 +1156,10 @@ static void draw_minimap(uint32_t *fb,int w,int h,const sc3k_city_state_t *city,
     if (city) {
         uint64_t rev = atomic_load_explicit(&mm_revision, memory_order_relaxed);
         uint64_t tick = ui->world_meta ? ui->world_meta->current_tick : 0;
+        uint64_t seed = ui->world_meta ? ui->world_meta->global_seed : 0;
         uint64_t sample_hash = minimap_sample_hash(city, n);
-        if (!mm_valid || city != mm_city || tick != mm_tick || sample_hash != mm_hash || rev != mm_rev ||
+        if (!mm_valid || city != mm_city || tick != mm_tick || seed != mm_seed ||
+            sample_hash != mm_hash || rev != mm_rev ||
             memcmp(mm_dirty, city->chunk_dirty_bits, sizeof(mm_dirty)) != 0) {
             for (int y = 0; y < MM_H; ++y) {
                 for (int x = 0; x < MM_W; ++x) {
@@ -1095,6 +1169,7 @@ static void draw_minimap(uint32_t *fb,int w,int h,const sc3k_city_state_t *city,
             }
             mm_city = city;
             mm_tick = tick;
+            mm_seed = seed;
             mm_hash = sample_hash;
             mm_rev = rev;
             memcpy(mm_dirty, city->chunk_dirty_bits, sizeof(mm_dirty));
@@ -1114,6 +1189,7 @@ static void draw_minimap(uint32_t *fb,int w,int h,const sc3k_city_state_t *city,
         mm_valid = false;
         mm_city = NULL;
     }
+    pthread_mutex_unlock(&mm_mutex);
     text_draw_sharp(fb,w,h,mx+78,my+3,"N",0xff40d8ffu);
     float fcx=isfinite(ui->viewports[0].cam_x)?ui->viewports[0].cam_x:(float)n*0.5f;
     float fcz=isfinite(ui->viewports[0].cam_z)?ui->viewports[0].cam_z:(float)n*0.5f;
@@ -1143,7 +1219,12 @@ static void draw_rci_and_dock(uint32_t *fb,int w,int h,const sc3k_city_state_t *
     const char *nul=memchr(c->ticker_text,'\0',sizeof(c->ticker_text)); size_t len=nul?(size_t)(nul-c->ticker_text):sizeof(c->ticker_text);
     if(len){size_t off=(c->ticker_scroll/120u)%len;while(off<len&&((unsigned char)c->ticker_text[off]&0xC0u)==0x80u)++off;if(off==len)off=0;const char *ticker=c->ticker_text+off;text_draw_clipped_cell(fb,w,h,hl.ticker,hl.ticker.x+4,hl.ticker.y+(hl.ticker.h-7*fit_text_cell(cell,hl.ticker,ticker))/2,ticker,fit_text_cell(cell,hl.ticker,ticker),0xff50f040u);}
     char pop[32],funds[32],date[32],buf[64];
-    int64_t population=ui->display_population_valid?ui->display_population:sc3k_display_population(&ui->city_info,city,m);
+    uint64_t seed = m ? m->global_seed : 0;
+    pthread_mutex_lock(&population_mutex);
+    bool cached_population = ui->display_population_valid && population_identity_matches(ui, seed);
+    int64_t population = cached_population ? ui->display_population : 0;
+    pthread_mutex_unlock(&population_mutex);
+    if (!cached_population) population = sc3k_display_population(&ui->city_info, city, m);
     sc3k_format_i64_commas(population,pop,sizeof(pop));
     sc3k_format_i64_commas(m?m->players[p].treasury_simoleons:0,funds,sizeof(funds));
     sc3k_format_calendar_date(ui->city_info.valid?ui->city_info.year:2000u,ui->city_info.valid?ui->city_info.day_of_year:1u,m?m->current_tick:0u,date,sizeof(date));
@@ -1173,19 +1254,34 @@ static void draw_rci_and_dock(uint32_t *fb,int w,int h,const sc3k_city_state_t *
 
 static void render_query_popup(uint32_t *fb,int w,int h,const sc3k_city_state_t *city,const sc3k_ui_state_t *ui)
 {
-    int ms=ui_text_cell(ui,w,h);sc3k_ui_rect_t modal=query_modal_rect(ui,w,h);int title_h=26*ms,row_step=18*ms;
+    enum { QUERY_ROWS = 6 };
+    sc3k_ui_rect_t modal = query_modal_rect(ui, w, h);
+    sc3k_ui_rect_t confirm = modal_confirm(modal);
+    int bottom = confirm.y > modal.y ? confirm.y : modal.y + modal.h;
+    int content_h = bottom - modal.y;
+    int ms = clamp_int(content_h / (7 * (QUERY_ROWS + 1)), 1, ui_text_cell(ui, w, h));
+    int title_h = clamp_int(content_h - QUERY_ROWS * 7 * ms, 0, 26 * ms);
+    int gap = clamp_int(content_h - title_h - QUERY_ROWS * 7 * ms, 0, 12 * ms);
+    int by = clamp_int(modal.y + title_h + gap, 0, h);
+    int bh = clamp_int(modal.h - title_h - gap, 0, bottom - by);
+    int row_h = clamp_int(bh / QUERY_ROWS, 1, 18 * ms);
     bevel_box(fb,w,h,modal,0xfffcb2a0u,0xffffe4dcu,0xffb05244u);
     box(fb,w,h,modal.x,modal.y,modal.w,title_h,0xfff07e64u);
     text_center_cell(fb,w,h,(sc3k_ui_rect_t){modal.x,modal.y,modal.w,title_h},"Tile Query",ms,0xfffff6f4u);
     int x=ui->ctrl.query_tile_x,y=ui->ctrl.query_tile_y; char line[96];
     unsigned height=0,water=0,power=0,pipe=0,zone=0,land=0,pollution=0,traffic=0;uint16_t building=0;
     if(city&&x<SC3K_MAX_SIZE&&y<SC3K_MAX_SIZE){height=city->terrain_height[y][x];power=!!(city->utility_mask[y][x]&1u);water=!!(city->utility_mask[y][x]&2u);pipe=!!(city->utility_mask[y][x]&4u);zone=city->zone_type[y][x];building=city->building_id[y][x];land=city->land_value[y][x];pollution=city->pollution[y][x];traffic=city->traffic[y][x];}
-    const char *rows[7];
+    const char *rows[QUERY_ROWS];
     snprintf(line,sizeof(line),"Tile (%d, %d)  Height %u",x,y,height);rows[0]=line;
     char data[6][64];snprintf(data[0],64,"Water %s  Power %s  Pipe %s",water?"Yes":"No",power?"Yes":"No",pipe?"Yes":"No");snprintf(data[1],64,"Zone %u  Building 0x%04x",zone,building);snprintf(data[2],64,"Land value %u",land);snprintf(data[3],64,"Pollution %u",pollution);snprintf(data[4],64,"Traffic %u",traffic);
-    for(int i=0;i<5;i++)rows[i+1]=data[i];
-    for(int i=0;i<6;i++)text_draw_clipped_cell(fb,w,h,modal,modal.x+14*ms,modal.y+title_h+12*ms+i*row_step,rows[i],fit_text_cell(ms,modal,rows[i]),0xff501c14u);
-    sc3k_ui_rect_t confirm=modal_confirm(modal);bevel_box(fb,w,h,confirm,0xfffcb2a0u,0xffffe4dcu,0xfff07e64u);
+    for(int i=0;i<QUERY_ROWS-1;i++)rows[i+1]=data[i];
+    for (int i = 0; i < QUERY_ROWS; ++i) {
+        int offset = clamp_int(i * row_h, 0, bh);
+        sc3k_ui_rect_t row = {modal.x, by + offset, modal.w, clamp_int(bh - offset, 0, row_h)};
+        int cell = fit_text_cell(ms, row, rows[i]);
+        text_draw_clipped_cell(fb, w, h, row, row.x + 14 * ms, row.y, rows[i], cell, 0xff501c14u);
+    }
+    bevel_box(fb,w,h,confirm,0xfffcb2a0u,0xffffe4dcu,0xfff07e64u);
     const sc3k_sprite_t *sp=ui_sprite(ui,0x82b9b75bu,0xc2b99d52u);if(sp)blit_sprite_scaled(fb,w,h,sp,0,0,22,22,confirm);else text_center_cell(fb,w,h,confirm,"OK",ms,0xff501c14u);
 }
 

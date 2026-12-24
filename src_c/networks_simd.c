@@ -761,7 +761,7 @@ static inline void run_traffic_walk(
             if ((next->road_flags[ny][nx] & 0x3Fu) == 0
                 || (restrict_heavy && !dist_allow_heavy[next->district_id[ny][nx]]))
                 continue;
-            int p = d < 2u ? lpx : lpy;
+            uint32_t p = (uint32_t)(d < 2u ? lpx : lpy) & 63u;
             uint64_t pbit = 1ull << p;
             if ((portal_out_mask[d] & pbit) == 0ull) {
                 portal_out[d][p] = vol;

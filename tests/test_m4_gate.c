@@ -1,4 +1,5 @@
 #include "sc3k_internal.h"
+#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -6,6 +7,8 @@
 
 extern void adainit(void);
 extern void adafinal(void);
+extern bool sc3k_history_undo_last(sc3k_city_state_t *state, sc3k_world_meta_t *meta,
+                                  uint8_t player);
 #if defined(__SANITIZE_ADDRESS__)
 const char *__asan_default_options(void);
 const char *__asan_default_options(void) { return "use_sigaltstack=0:detect_leaks=1"; }
@@ -337,6 +340,287 @@ static void test_adaptive_ui_mouse_free(void)
     CHECK(!ui.ctrl.menu_open);
 }
 
+static void check_round1_blueprints(void)
+{
+    const uint8_t zone = 0, util = 0;
+    const uint8_t road = SC3K_ROAD_STREET | SC3K_ROAD_ONEWAY_N | SC3K_ROAD_TRUNK_LOCKED;
+    const uint16_t building = 0;
+    const uint8_t slot = 4;
+    const char *tmp_dir = getenv("TMPDIR");
+    if (!tmp_dir || !*tmp_dir) tmp_dir = "/tmp";
+    char dir[4096];
+    const int dir_len = snprintf(dir, sizeof dir, "%s/sc3k_bp_XXXXXX", tmp_dir);
+    if (dir_len < 0 || (size_t)dir_len >= sizeof dir) {
+        CHECK(false);
+        return;
+    }
+    if (!mkdtemp(dir)) {
+        CHECK(false);
+        return;
+    }
+
+    char bin[sizeof dir + sizeof "/road.bin"], toml[sizeof dir + sizeof "/road.toml"];
+    snprintf(bin, sizeof bin, "%s/road.bin", dir);
+    snprintf(toml, sizeof toml, "%s/road.toml", dir);
+    CHECK(sc3k_blueprint_save_bin(bin, slot, 1, 1, &zone, &road, &util, &building));
+    CHECK(sc3k_blueprint_save_toml(toml, slot, 1, 1, &zone, &road, &util, &building));
+    CHECK(sc3k_blueprint_load_toml(toml, slot));
+    bool loaded = sc3k_blueprint_load_bin(bin, slot);
+    CHECK(loaded);
+
+    unlink(bin);
+    unlink(toml);
+    DIR *entries = opendir(dir);
+    CHECK(entries != NULL);
+    if (entries) {
+        struct dirent *entry;
+        while ((entry = readdir(entries)) != NULL) {
+            if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+            CHECK(strstr(entry->d_name, ".tmp.") == NULL);
+            CHECK(unlinkat(dirfd(entries), entry->d_name, 0) == 0);
+        }
+        CHECK(closedir(entries) == 0);
+    }
+    CHECK(rmdir(dir) == 0);
+    if (!loaded) return;
+
+    sc3k_tool_command_t stamp = {.cmd_kind = SC3K_CMD_STAMP_BLUEPRINT, .tool_subtype = slot,
+        .start_x = 20, .start_y = 10, .end_x = 20, .end_y = 10};
+    int64_t costs[2];
+    for (size_t i = 0; i < 2; ++i) {
+        const uint16_t x = stamp.start_x, y = stamp.start_y;
+        state_a.wealth_tier[y][x] = 3;
+        state_a.ghost_blueprint[y][x] = 1;
+        costs[i] = sc3k_sim_apply_command(&state_a, &meta_a, &stamp);
+        CHECK(costs[i] > 0);
+        CHECK(state_a.road_flags[y][x] ==
+              (SC3K_ROAD_STREET | (i == 0 ? SC3K_ROAD_ONEWAY_N : SC3K_ROAD_ONEWAY_E)));
+        CHECK(state_a.wealth_tier[y][x] == 0);
+        CHECK(state_a.ghost_blueprint[y][x] == 0);
+        ++stamp.start_x;
+        ++stamp.end_x;
+        stamp.modifiers = SC3K_MOD_ROTATE_90;
+    }
+    CHECK(costs[0] == costs[1]);
+}
+
+static void check_round1_input(void)
+{
+    sc3k_input_state_t in;
+    sc3k_input_init(&in, 0, meta_a.active_map_size);
+    sc3k_tool_command_t cmd = {0};
+    sc3k_input_event_t ev = {.kind = SC3K_EV_MOUSE_PIPETTE, .a = in.map_size, .b = 10};
+    /* A clamped pipette event would select this building. */
+    state_a.building_id[10][in.map_size - 1] = 0x3005;
+    CHECK(!sc3k_input_feed_event(&in, &ev, &state_a, &cmd));
+    CHECK(in.cursor_x == 0 && in.cursor_y == 0);
+    CHECK(in.cmd_kind == SC3K_CMD_BUILD_LINE && in.tool_subtype == SC3K_ROAD_STREET);
+    CHECK(cmd.cmd_kind == SC3K_CMD_NONE);
+    state_a.building_id[10][in.map_size - 1] = 0;
+
+    ev = (sc3k_input_event_t){.kind = SC3K_EV_MOUSE_DOWN, .a = 10, .b = 11};
+    CHECK(!sc3k_input_feed_event(&in, &ev, &state_a, &cmd));
+    ev = (sc3k_input_event_t){.kind = SC3K_EV_TOUCH_CONFIRM_BUTTON, .a = 30, .b = 31};
+    CHECK(!sc3k_input_feed_event(&in, &ev, &state_a, &cmd));
+    CHECK(in.dragging && in.active_device == SC3K_INPUT_MOUSE_KB);
+    CHECK(in.anchor_end_x == 10 && in.anchor_end_y == 11 && cmd.cmd_kind == SC3K_CMD_NONE);
+    ev = (sc3k_input_event_t){.kind = SC3K_EV_MOUSE_UP, .a = 12, .b = 13};
+    CHECK(sc3k_input_feed_event(&in, &ev, &state_a, &cmd));
+    CHECK(!in.dragging && cmd.cmd_kind == SC3K_CMD_BUILD_LINE);
+    CHECK(cmd.start_x == 10 && cmd.start_y == 11 && cmd.end_x == 12 && cmd.end_y == 13);
+
+    cmd = (sc3k_tool_command_t){0};
+    ev = (sc3k_input_event_t){.kind = SC3K_EV_TOUCH_DOWN, .a = 14, .b = 15};
+    CHECK(!sc3k_input_feed_event(&in, &ev, &state_a, &cmd));
+    ev = (sc3k_input_event_t){.kind = SC3K_EV_MOUSE_UP, .a = 30, .b = 31};
+    CHECK(!sc3k_input_feed_event(&in, &ev, &state_a, &cmd));
+    CHECK(in.dragging && in.touch_has_anchors && in.active_device == SC3K_INPUT_TOUCH);
+    CHECK(in.anchor_end_x == 14 && in.anchor_end_y == 15 && cmd.cmd_kind == SC3K_CMD_NONE);
+    ev = (sc3k_input_event_t){.kind = SC3K_EV_TOUCH_CONFIRM_BUTTON};
+    CHECK(sc3k_input_feed_event(&in, &ev, &state_a, &cmd));
+    CHECK(!in.dragging && cmd.cmd_kind == SC3K_CMD_BUILD_LINE);
+    CHECK(cmd.start_x == 14 && cmd.start_y == 15 && cmd.end_x == 14 && cmd.end_y == 15);
+}
+
+static void check_round1_render(void)
+{
+    sc3k_render_ctx_t *ctx = sc3k_render_create(NULL, fb, 64, 64);
+    CHECK(ctx != NULL);
+    if (!ctx) return;
+
+    sc3k_ui_state_t ui = {.world_meta = &meta_a,
+        .viewports = {{.cam_x = 20, .cam_z = 20, .rot = 5},
+                      {.cam_x = 20, .cam_z = 20, .rot = 255}}};
+    CHECK(sc3k_render_frame(ctx, &state_a, &ui));
+    ui.viewports[0].rot = 255;
+    CHECK(sc3k_render_frame(ctx, &state_a, &ui));
+
+    uint32_t *pixel = calloc(1, sizeof *pixel);
+    CHECK(pixel != NULL);
+    if (pixel) {
+        sc3k_render_resize(ctx, pixel, 1, 1);
+        const sc3k_split_layout_t splits[] = {SC3K_SPLIT_VERTICAL, SC3K_SPLIT_HORIZONTAL};
+        for (size_t i = 0; i < sizeof splits / sizeof splits[0]; ++i) {
+            uint16_t x, y;
+            int view;
+            ui.split_layout = splits[i];
+            CHECK(sc3k_render_frame(ctx, &state_a, &ui));
+            /* The sole pixel belongs to the split divider. */
+            CHECK(!sc3k_render_screen_to_tile(ctx, &state_a, &ui, 0, 0, &x, &y, &view));
+        }
+    }
+    sc3k_render_destroy(ctx);
+    free(pixel);
+}
+
+static void test_round1_regressions(void)
+{
+    enum { classic_size = 256, offset = (1024 - classic_size) / 2 };
+    sc3k_sim_init(&state_a, &meta_a, 1, SC3K_RULESET_HYBRID_SC3500);
+    meta_a.active_map_size = classic_size;
+    state_a.cadastral_status[0][0] = SC3K_CHUNK_OWNED_ACTIVE;
+    state_a.cadastral_status[0][1] = SC3K_CHUNK_OWNED_ACTIVE;
+    state_a.cadastral_owner[0][0] = 0;
+    state_a.cadastral_owner[0][1] = 0;
+
+    /* Two dry, empty, adjacent chunks give 8192 eligible tiles. */
+    for (size_t y = 0; y < SC3K_CHUNK_SIZE; ++y) {
+        memset(state_a.terrain_height[y], 64, 2 * SC3K_CHUNK_SIZE);
+        memset(state_a.utility_mask[y], 0, 2 * SC3K_CHUNK_SIZE);
+    }
+    /* Fund the entire fill so a rejection cannot be caused by insufficient funds. */
+    meta_a.players[0].treasury_simoleons = 15 * 2 * SC3K_CHUNK_SIZE * SC3K_CHUNK_SIZE;
+    int64_t treasury = meta_a.players[0].treasury_simoleons;
+    CHECK(apply(SC3K_CMD_FLOOD_FILL_ZONE, 1, 0, 0, 0, 0) < 0);
+    size_t committed = 0;
+    for (size_t y = 0; y < classic_size; ++y)
+        for (size_t x = 0; x < classic_size; ++x) committed += state_a.zone_type[y][x] != 0;
+    CHECK(committed == 0);
+    CHECK(meta_a.players[0].treasury_simoleons == treasury);
+
+    CHECK(apply(SC3K_CMD_PAINT_DISTRICT, 3, 10, 10, 10, 10) >= 0);
+    CHECK(state_a.district_id[10][10] == 3);
+
+    const struct { uint8_t kind; uint16_t subtype, building; } overwrites[] = {
+        {SC3K_CMD_BUILD_LINE, SC3K_ROAD_STREET, 0x001d},
+        {SC3K_CMD_PLACE_BUILDING, 0x3001, 0x3001},
+        {SC3K_CMD_COMMIT_GHOSTS, 0, 0x001d},
+        {SC3K_CMD_TERRAFORM, 4, 0x0006},
+    };
+    const size_t civic_count = sc3k_civic_count();
+    for (size_t i = 0; i < sizeof overwrites / sizeof overwrites[0]; ++i) {
+        const uint16_t x = 10 + i, y = 10;
+        CHECK(apply(SC3K_CMD_PLACE_BUILDING, 0x3005, x, y, x, y) > 0);
+        CHECK(sc3k_civic_count() == civic_count + 1);
+        if (overwrites[i].kind == SC3K_CMD_COMMIT_GHOSTS)
+            state_a.ghost_blueprint[y][x] = 0x4000 | SC3K_ROAD_STREET | SC3K_ROAD_TRUNK_LOCKED;
+        CHECK(apply(overwrites[i].kind, overwrites[i].subtype, x, y, x, y) > 0);
+        CHECK(state_a.building_id[y][x] == overwrites[i].building);
+        CHECK(sc3k_civic_count() == civic_count);
+        if (overwrites[i].kind == SC3K_CMD_COMMIT_GHOSTS)
+            CHECK(state_a.road_flags[y][x] == SC3K_ROAD_STREET);
+    }
+
+    check_round1_blueprints();
+    check_round1_input();
+    check_round1_render();
+
+    const uint16_t undo_x = SC3K_CHUNK_SIZE + 2, undo_y = 10;
+    const size_t chunk = (undo_y / SC3K_CHUNK_SIZE) * SC3K_GRID_CHUNKS + undo_x / SC3K_CHUNK_SIZE;
+    CHECK(apply(SC3K_CMD_BUILD_LINE, SC3K_ROAD_STREET, undo_x, undo_y, undo_x, undo_y) > 0);
+    const uint64_t tick = meta_a.current_tick;
+    sc3k_city_state_t *next = step(&state_a, 1);
+    CHECK(meta_a.current_tick == tick + 1);
+    memset(next->chunk_dirty_bits, 0, sizeof next->chunk_dirty_bits);
+    meta_a.network_graph_dirty = 0;
+    CHECK(sc3k_history_undo_last(next, &meta_a, 0));
+    CHECK(meta_a.network_graph_dirty == 1);
+    CHECK((next->chunk_dirty_bits[chunk / 64] & (UINT64_C(1) << (chunk % 64))) != 0);
+    CHECK(next->road_flags[undo_y][undo_x] == 0);
+
+    const sc3k_tool_command_t station = {.cmd_kind = SC3K_CMD_PLACE_BUILDING,
+        .tool_subtype = 0x3005, .start_x = 25, .start_y = 26, .end_x = 25, .end_y = 26};
+    CHECK(sc3k_sim_apply_command(next, &meta_a, &station) > 0);
+    sc3k_civic_budget_t budget = {0};
+    CHECK(sc3k_civic_get_budget(station.start_x, station.start_y, &budget));
+    budget.auto_scale_enabled = 0;
+    budget.funding_percent = 135;
+    CHECK(sc3k_civic_set_budget(&budget));
+    CHECK(sc3k_civic_count() == civic_count + 1);
+    sc3k_cadastral_embed_256_to_1024(NULL, &meta_a, classic_size);
+    sc3k_cadastral_embed_256_to_1024(next, NULL, classic_size);
+    CHECK(meta_a.active_map_size == classic_size);
+    sc3k_transit_line_t line = {.stop_x = {10, 20}, .stop_y = {11, 21},
+                                .stop_count = 2, .headway_budget_pct = 100};
+    CHECK(sc3k_transit_upsert_line(&meta_a, 0, &line));
+    sc3k_cadastral_embed_256_to_1024(next, &meta_a, classic_size);
+    CHECK(meta_a.transit_lines[0].stop_x[0] == 10 + offset && meta_a.transit_lines[0].stop_y[0] == 11 + offset &&
+          meta_a.transit_lines[0].stop_x[1] == 20 + offset && meta_a.transit_lines[0].stop_y[1] == 21 + offset);
+    CHECK(meta_a.active_map_size == 1024);
+    CHECK(sc3k_civic_count() == civic_count + 1);
+    CHECK(sc3k_civic_get_budget(station.start_x + offset, station.start_y + offset, &budget));
+    CHECK(budget.tile_x == station.start_x + offset && budget.tile_y == station.start_y + offset);
+    CHECK(budget.auto_scale_enabled == 0 && budget.funding_percent == 135);
+    CHECK(sc3k_civic_get_budget(station.start_x, station.start_y, &budget));
+    CHECK(budget.auto_scale_enabled == 1 && budget.funding_percent == 100);
+}
+
+static void test_round2_ui_regressions(void)
+{
+    static sc3k_world_meta_t meta_b;
+    sc3k_ui_state_t ui = {0};
+    sc3k_tool_command_t cmd = {0};
+    sc3k_ui_event_t ev = {.kind = SC3K_UI_EV_MOUSE_CLICK, .x = 899, .y = 726};
+    sc3k_sim_init(&state_a, &meta_a, 1, SC3K_RULESET_HYBRID_SC3500);
+    sc3k_ui_init_state(&ui, &meta_a, 1024, 768, 1.0f);
+    uint8_t rot = ui.viewports[0].rot, zoom = ui.viewports[0].zoom;
+    CHECK(sc3k_ui_handle_event(&ui, &state_a, &meta_a, &cmd, &ev, 1024, 768));
+    CHECK(ui.viewports[0].rot == ((rot + 3u) & 3u) && ui.viewports[0].zoom == zoom);
+
+    ui.ctrl.active_drawer = 0; ui.ctrl.menu_open = true;
+    ev.kind = SC3K_UI_EV_BACK;
+    CHECK(sc3k_ui_handle_event(&ui, &state_a, &meta_a, &cmd, &ev, 1024, 768));
+    CHECK(!ui.ctrl.menu_open && ui.ctrl.active_drawer == 0);
+
+    ev = (sc3k_ui_event_t){.kind = SC3K_UI_EV_RADIAL_PICK, .x = 0, .y = 0};
+    CHECK(sc3k_ui_handle_event(&ui, &state_a, &meta_a, &cmd, &ev, 1024, 768));
+    CHECK(cmd.cmd_kind == SC3K_CMD_BUILD_LINE);
+    uint16_t subtype = cmd.tool_subtype;
+    ev.y = 1;
+    CHECK(sc3k_ui_handle_event(&ui, &state_a, &meta_a, &cmd, &ev, 1024, 768));
+    CHECK(cmd.cmd_kind == SC3K_CMD_BUILD_LINE && cmd.tool_subtype != subtype);
+    ev.y = 2;
+    CHECK(sc3k_ui_handle_event(&ui, &state_a, &meta_a, &cmd, &ev, 1024, 768));
+    CHECK(cmd.cmd_kind == SC3K_CMD_BUILD_LINE && cmd.tool_subtype == 4);
+    static const uint16_t expected[] = {101, 102, 103, 8};
+    for (ev.y = 3; ev.y < 7; ++ev.y) {
+        CHECK(sc3k_ui_handle_event(&ui, &state_a, &meta_a, &cmd, &ev, 1024, 768));
+        CHECK(cmd.cmd_kind == SC3K_CMD_BUILD_LINE && cmd.tool_subtype == expected[ev.y - 3]);
+    }
+
+    ui.ctrl.active_drawer = -1; meta_a.active_map_size = 128;
+    ev = (sc3k_ui_event_t){.kind = SC3K_UI_EV_MOUSE_CLICK, .x = 944, .y = 674};
+    CHECK(sc3k_ui_handle_event(&ui, &state_a, NULL, &cmd, &ev, 1024, 768));
+    CHECK(ui.viewports[0].cam_x >= 63.0f && ui.viewports[0].cam_x <= 65.0f &&
+          ui.viewports[0].cam_z >= 63.0f && ui.viewports[0].cam_z <= 65.0f);
+
+    ui.city_info.valid = true; ui.city_info.population = 12345;
+    strcpy(ui.city_info.city_name, "Old City");
+    meta_a.current_tick = 1;
+    sc3k_ui_update_ticker(&ui, &state_a, &meta_a, 0);
+    CHECK(ui.display_population_valid);
+    ui.city_info.population = 67890;
+    strcpy(ui.city_info.city_name, "New City");
+    ++meta_a.global_seed;
+    sc3k_ui_update_ticker(&ui, NULL, &meta_a, 0);
+    CHECK(strstr(ui.ctrl.ticker_text, "New City") && strstr(ui.ctrl.ticker_text, "POP: 67,890"));
+    sc3k_sim_init(&state_b, &meta_b, 2, SC3K_RULESET_HYBRID_SC3500);
+    meta_b.current_tick = 1; meta_b.current_month_index = meta_a.current_month_index;
+    sc3k_ui_init_state(&ui, &meta_b, 1024, 768, 1.0f);
+    CHECK(!ui.display_population_valid ||
+          ui.display_population == sc3k_display_population(&ui.city_info, &state_b, &meta_b));
+}
+
 int main(void)
 {
     adainit();
@@ -344,6 +628,8 @@ int main(void)
     test_hybrid_economy_and_civic();
     test_classic_sc3_five_years();
     test_adaptive_ui_mouse_free();
+    test_round1_regressions();
+    test_round2_ui_regressions();
     adafinal();
     if (failures) { fprintf(stderr, "M4 gate: %d failure(s)\n", failures); return 1; }
     puts("GATE M4 PASS");

@@ -16,6 +16,25 @@ package body SC3K.Civic is
       Count := 0;
    end Reset_All;
 
+   procedure Shift_All (Offset : Natural) is
+   begin
+      for E of Entries loop
+         if E.Active then
+            --  Bound the sum before adding, even for Offset = Natural'Last.
+            if Offset >= Max_Size
+              or else Natural (E.Cfg.Tile_X) >= Max_Size - Offset
+              or else Natural (E.Cfg.Tile_Y) >= Max_Size - Offset
+            then
+               E.Active := False;
+               Count := Count - 1;
+            else
+               E.Cfg.Tile_X := E.Cfg.Tile_X + Word_Val (Offset);
+               E.Cfg.Tile_Y := E.Cfg.Tile_Y + Word_Val (Offset);
+            end if;
+         end if;
+      end loop;
+   end Shift_All;
+
    procedure Register_Station
      (X, Y : Tile_Coord; Owner : Byte_Val; Building_ID : Word_Val) is
    begin
