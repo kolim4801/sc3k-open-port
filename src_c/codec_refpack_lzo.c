@@ -46,11 +46,17 @@ static bool match(decoder_t *d, size_t distance, size_t n)
 {
     if (!distance || distance > d->used || n > d->capacity - d->used)
         return false;
-    // A match can extend into bytes produced by this same match.
-    for (size_t i = 0; i < n; ++i) {
-        d->dst[d->used] = d->dst[d->used - distance];
-        ++d->used;
+    uint8_t *out = d->dst + d->used;
+    size_t copied = n < distance ? n : distance;
+    memcpy(out, out - distance, copied);
+    // Repeat the prefix already written, doubling it when possible.
+    while (copied < n) {
+        const size_t remaining = n - copied;
+        const size_t count = remaining < copied ? remaining : copied;
+        memcpy(out + copied, out, count);
+        copied += count;
     }
+    d->used += n;
     return true;
 }
 
@@ -116,14 +122,150 @@ bool sc3k_refpack_decompress(const uint8_t *src, size_t src_len,
     return false;
 }
 
+enum { REFPACK_HASH_BITS = 15, REFPACK_HASH_SIZE = 1 << REFPACK_HASH_BITS };
+
+static size_t refpack_hash(const uint8_t *p)
+{
+    const uint32_t key = ((uint32_t)p[0] << 16) | ((uint32_t)p[1] << 8) | p[2];
+    const uint32_t mixed = key * UINT32_C(2654435761);
+    return mixed >> (32 - REFPACK_HASH_BITS);
+}
+
+static bool refpack_emit_runs(const uint8_t *src, size_t *start, size_t end,
+                              uint8_t *dst, size_t dst_cap, size_t *used)
+{
+    while (end - *start >= 4) {
+        size_t count = (end - *start) & ~(size_t)3;
+        if (count > 112)
+            count = 112;
+        if (count + 1 > dst_cap - *used)
+            return false;
+        dst[(*used)++] = (uint8_t)(0xdf + count / 4);
+        memcpy(dst + *used, src + *start, count);
+        *used += count;
+        *start += count;
+    }
+    return true;
+}
+
+static size_t refpack_match_opcode(uint8_t op[4], size_t plain,
+                                    size_t length, size_t distance)
+{
+    const size_t offset = distance - 1;
+    if (length <= 10 && distance <= 1024) {
+        op[0] = (uint8_t)(((offset >> 8) << 5) | ((length - 3) << 2) | plain);
+        op[1] = (uint8_t)offset;
+        return 2;
+    }
+    if (length <= 67 && distance <= 16384) {
+        op[0] = (uint8_t)(0x80 | (length - 4));
+        op[1] = (uint8_t)((plain << 6) | (offset >> 8));
+        op[2] = (uint8_t)offset;
+        return 3;
+    }
+    const size_t count = length - 5;
+    op[0] = (uint8_t)(0xc0 | ((offset >> 16) << 4) | ((count >> 8) << 2) | plain);
+    op[1] = (uint8_t)(offset >> 8);
+    op[2] = (uint8_t)offset;
+    op[3] = (uint8_t)count;
+    return 4;
+}
+
+bool sc3k_refpack_compress(const uint8_t *src, size_t src_len,
+                           uint8_t *dst, size_t dst_cap, size_t *out_len)
+{
+    if (!out_len)
+        return false;
+    *out_len = 0;
+    if ((!src && src_len) || !dst || src_len > UINT32_MAX)
+        return false;
+
+    const size_t header = src_len > 0xffffffu ? 6 : 5;
+    if (dst_cap < header + 1)
+        return false;
+
+    uint32_t *positions = NULL;
+    if (src_len >= 3) {
+        positions = calloc(REFPACK_HASH_SIZE, sizeof(*positions));
+        if (!positions)
+            return false;
+    }
+
+    dst[0] = header == 6 ? 0x90 : 0x10;
+    dst[1] = 0xfb;
+    for (size_t i = 2; i < header; ++i)
+        dst[i] = (uint8_t)(src_len >> (8 * (header - 1 - i)));
+
+    size_t used = header;
+    size_t literal_start = 0;
+    for (size_t pos = 0; src_len - pos >= 3;) {
+        const size_t hash = refpack_hash(src + pos);
+        // Store positions plus one so that zero denotes an empty slot.
+        const uint32_t entry = positions[hash];
+        positions[hash] = (uint32_t)(pos + 1);
+        if (!entry || pos - (entry - 1) > 131072) {
+            ++pos;
+            continue;
+        }
+
+        const size_t previous = entry - 1;
+        const size_t distance = pos - previous;
+        const size_t min_length = distance <= 1024 ? 3 : (distance <= 16384 ? 4 : 5);
+        const size_t remaining = src_len - pos;
+        const size_t limit = remaining < 1028 ? remaining : 1028;
+        size_t length = 0;
+        while (length < limit && src[previous + length] == src[pos + length])
+            ++length;
+        if (length < min_length) {
+            ++pos;
+            continue;
+        }
+
+        if (!refpack_emit_runs(src, &literal_start, pos, dst, dst_cap, &used))
+            goto fail;
+        const size_t plain = pos - literal_start;
+        uint8_t op[4];
+        const size_t op_len = refpack_match_opcode(op, plain, length, distance);
+        if (op_len + plain > dst_cap - used)
+            goto fail;
+        memcpy(dst + used, op, op_len);
+        memcpy(dst + used + op_len, src + literal_start, plain);
+        used += op_len + plain;
+
+        const size_t end = pos + length;
+        // Matches can start at any position in the bytes just encoded.
+        for (++pos; pos < end && src_len - pos >= 3; ++pos)
+            positions[refpack_hash(src + pos)] = (uint32_t)(pos + 1);
+        pos = end;
+        literal_start = end;
+    }
+
+    if (!refpack_emit_runs(src, &literal_start, src_len, dst, dst_cap, &used))
+        goto fail;
+    const size_t plain = src_len - literal_start;
+    if (1 + plain > dst_cap - used)
+        goto fail;
+    dst[used++] = (uint8_t)(0xfc | plain);
+    if (plain)
+        memcpy(dst + used, src + literal_start, plain);
+    *out_len = used + plain;
+    free(positions);
+    return true;
+
+fail:
+    free(positions);
+    return false;
+}
+
 static bool lzo_length(decoder_t *d, size_t field, size_t mask, size_t base, size_t *n)
 {
     *n = base + field;
     if (field)
         return true;
     *n += mask;
-    while (d->remaining) {
-        unsigned b = *take(d, 1);
+    const uint8_t *p;
+    while ((p = take(d, 1)) != NULL) {
+        const unsigned b = *p;
         if (*n > SIZE_MAX - 255)
             return false;
         *n += b ? b : 255;
@@ -145,12 +287,15 @@ bool sc3k_minilzo_decompress(const uint8_t *src, size_t src_len,
     // Low opcodes depend on whether the previous literal run was 0, 1..3 or >=4.
     size_t previous = 0;
     if (src[0] > 17) {
-        previous = *take(&d, 1) - 17;
+        previous = src[0] - 17;
+        ++d.src;
+        --d.remaining;
         if (!literals(&d, previous))
             return false;
     }
-    while (d.remaining) {
-        const unsigned t = *take(&d, 1);
+    const uint8_t *token;
+    while ((token = take(&d, 1)) != NULL) {
+        const unsigned t = *token;
         size_t length, distance, tail;
         if (t < 16 && !previous) {
             if (!lzo_length(&d, t, 15, 3, &previous) || !literals(&d, previous))
@@ -369,6 +514,8 @@ void sc3k_sprite_free(sc3k_sprite_t *s)
 {
     if (s) {
         free(s->rgba);
+        free(s->row_min_x);
+        free(s->row_max_x);
         *s = (sc3k_sprite_t){0};
     }
 }

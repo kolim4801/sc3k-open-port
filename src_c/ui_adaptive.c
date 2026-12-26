@@ -5,8 +5,42 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#elif defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 #include <inttypes.h>
 #include <stdatomic.h>
+
+void sc3k_ui_step_camera_smooth(sc3k_ui_state_t *ui, const sc3k_world_meta_t *meta, float dt_sec)
+{
+    if (!ui) return;
+    float dt = fminf(fmaxf(dt_sec, 0.0f), 0.05f);
+    float limit = (float)(meta && meta->active_map_size ? meta->active_map_size : 1024);
+    float decay = expf(-dt * 12.0f), alpha = 1.0f - expf(-dt * 14.0f);
+    for (int v = 0; v < 2; ++v) {
+        sc3k_viewport_cam_t *cam = &ui->viewports[v];
+        cam->cam_x += ui->cam_vel_x[v] * dt;
+        cam->cam_z += ui->cam_vel_z[v] * dt;
+        ui->cam_vel_x[v] *= decay;
+        ui->cam_vel_z[v] *= decay;
+        if (fabsf(ui->cam_vel_x[v]) < 0.01f) ui->cam_vel_x[v] = 0.0f;
+        if (fabsf(ui->cam_vel_z[v]) < 0.01f) ui->cam_vel_z[v] = 0.0f;
+        if (ui->cam_glide_active[v]) {
+            float tx = fminf(fmaxf(ui->cam_glide_x[v], 0.0f), limit);
+            float tz = fminf(fmaxf(ui->cam_glide_z[v], 0.0f), limit);
+            cam->cam_x += (tx - cam->cam_x) * alpha;
+            cam->cam_z += (tz - cam->cam_z) * alpha;
+            if (hypotf(tx - cam->cam_x, tz - cam->cam_z) < 0.05f) {
+                cam->cam_x = tx; cam->cam_z = tz;
+                ui->cam_glide_active[v] = false;
+            }
+        }
+        cam->cam_x = fminf(fmaxf(cam->cam_x, 0.0f), limit);
+        cam->cam_z = fminf(fmaxf(cam->cam_z, 0.0f), limit);
+    }
+}
 
 static _Atomic uint64_t mm_revision = 0;
 void sc3k_ui_invalidate_minimap(void) { atomic_fetch_add_explicit(&mm_revision, 1u, memory_order_relaxed); }
@@ -65,6 +99,7 @@ void sc3k_ui_init_state(sc3k_ui_state_t *ui, sc3k_world_meta_t *meta, int w, int
 {
     if (!ui) return;
     memset(&ui->ctrl, 0, sizeof(ui->ctrl));
+    ui->ticker_last_slot = -1;
     ui->ctrl.active_drawer = -1;
     if (ui->sim_speed == 0) ui->sim_speed = 1;
     ui->ctrl.initialized = true;
@@ -101,7 +136,7 @@ static bool hit(sc3k_ui_rect_t r, int x, int y)
         (int64_t)x < (int64_t)r.x + r.w && (int64_t)y < (int64_t)r.y + r.h;
 }
 
-enum { PILL_COUNT = 9, OPTIONS_PILL = 8, MAX_DRAWER_ITEMS = 7 };
+enum { PILL_COUNT = 9, OPTIONS_PILL = 8, MAX_DRAWER_ITEMS = 8 };
 enum { PAUSE_BTN, PLAY_BTN, SPEED_BTN, QUERY_BTN, DOCK_BUTTONS };
 enum { ZOOM_IN, ZOOM_OUT, ROTATE_LEFT, ROTATE_RIGHT, LAYERS, MAP_BUTTONS };
 
@@ -111,6 +146,7 @@ typedef struct {
     uint16_t subtype;
     uint32_t overlay;
     sc3k_ui_panel_id_t panel;
+    sc3k_dialog_id_t dialog;
     bool query;
     uint32_t icon;
 } drawer_item_t;
@@ -121,26 +157,41 @@ typedef struct {
 } drawer_t;
 
 static const drawer_t drawers[PILL_COUNT] = {
-    {.count = 4, .items = {{.label="Trees", .cmd=SC3K_CMD_TERRAFORM, .subtype=4, .icon=0x2001u}, { .label="Water", .cmd=SC3K_CMD_TERRAFORM, .subtype=3, .icon=0x2002u},
+    {.count = 7, .items = {{.label="Raise", .cmd=SC3K_CMD_TERRAFORM, .subtype=0},
+         {.label="Lower", .cmd=SC3K_CMD_TERRAFORM, .subtype=1}, {.label="Level", .cmd=SC3K_CMD_TERRAFORM, .subtype=2},
+         {.label="Trees", .cmd=SC3K_CMD_TERRAFORM, .subtype=4, .icon=0x2001u}, { .label="Water", .cmd=SC3K_CMD_TERRAFORM, .subtype=3, .icon=0x2002u},
          {.label="Clear", .cmd=SC3K_CMD_BULLDOZE_RECT, .icon=0x2006u}, {.label="Undo", .cmd=SC3K_CMD_UNDO_LAST, .icon=0x2005u}}},
     {.count = 4, .items = {{.label="Res", .cmd=SC3K_CMD_PAINT_RECT, .subtype=1, .icon=0x3001u}, {.label="Com", .cmd=SC3K_CMD_PAINT_RECT, .subtype=2, .icon=0x3002u},
          {.label="Ind", .cmd=SC3K_CMD_PAINT_RECT, .subtype=3, .icon=0x3003u},
          {.label="Clear", .cmd=SC3K_CMD_BULLDOZE_RECT, .icon=0x3008u}}},
-    {.count = 3, .items = {{.label="Road", .cmd=SC3K_CMD_BUILD_LINE, .subtype=SC3K_ROAD_STREET, .icon=0x4001u},
+    {.count = 8, .items = {{.label="Road", .cmd=SC3K_CMD_BUILD_LINE, .subtype=SC3K_ROAD_STREET, .icon=0x4001u},
          {.label="Hwy", .cmd=SC3K_CMD_BUILD_LINE, .subtype=SC3K_ROAD_HIGHWAY, .icon=0x4002u},
+         {.label="Rail", .cmd=SC3K_CMD_BUILD_LINE, .subtype=101, .icon=0x4003u},
+         {.label="Subway", .cmd=SC3K_CMD_BUILD_LINE, .subtype=104, .icon=0x4004u},
+         {.label="Bridge", .cmd=SC3K_CMD_BUILD_LINE, .subtype=105, .icon=0x4005u},
+         {.label="Tunnel", .cmd=SC3K_CMD_BUILD_LINE, .subtype=107, .icon=0x4006u},
+         {.label="Ramp", .cmd=SC3K_CMD_BUILD_LINE, .subtype=108, .icon=0x4007u},
          {.label="Clear", .cmd=SC3K_CMD_BULLDOZE_RECT, .icon=0x400au}}},
-    {.count = 3, .items = {{.label="Power", .cmd=SC3K_CMD_PLACE_BUILDING, .subtype=0x3001, .icon=0x5002u}, {.label="Pump", .cmd=SC3K_CMD_PLACE_BUILDING, .subtype=0x3002, .icon=0x5009u},
+    {.count = 8, .items = {{.label="Power", .cmd=SC3K_CMD_PLACE_BUILDING, .subtype=0x3001, .icon=0x5002u},
+         {.label="Line", .cmd=SC3K_CMD_BUILD_LINE, .subtype=102, .icon=0x5003u},
+         {.label="Pump", .cmd=SC3K_CMD_PLACE_BUILDING, .subtype=0x3002, .icon=0x5009u},
+         {.label="Pipe", .cmd=SC3K_CMD_BUILD_LINE, .subtype=103, .icon=0x5004u},
+         {.label="Landfill", .cmd=SC3K_CMD_PLACE_BUILDING, .subtype=0x00e3},
+         {.label="Inciner", .cmd=SC3K_CMD_PLACE_BUILDING, .subtype=0x00e4},
+         {.label="PipesV", .overlay=SC3K_OVERLAY_UNDERGROUND, .icon=0x5005u},
          {.label="Clear", .cmd=SC3K_CMD_BULLDOZE_RECT, .icon=0x500bu}}},
-    {.count = 5, .items = {{.label="Police", .cmd=SC3K_CMD_PLACE_BUILDING, .subtype=0x3003, .icon=0x6002u}, {.label="Fire", .cmd=SC3K_CMD_PLACE_BUILDING, .subtype=0x3004, .icon=0x6003u},
+    {.count = 8, .items = {{.label="Police", .cmd=SC3K_CMD_PLACE_BUILDING, .subtype=0x3003, .icon=0x6002u}, {.label="Fire", .cmd=SC3K_CMD_PLACE_BUILDING, .subtype=0x3004, .icon=0x6003u},
          {.label="Care", .cmd=SC3K_CMD_PLACE_BUILDING, .subtype=0x3005, .icon=0x6004u}, {.label="Edu", .cmd=SC3K_CMD_PLACE_BUILDING, .subtype=0x3006, .icon=0x6006u},
+         {.label="Park", .cmd=SC3K_CMD_PLACE_BUILDING, .subtype=0x00d1}, {.label="Seaport", .cmd=SC3K_CMD_PLACE_BUILDING, .subtype=0x00e7},
+         {.label="Airport", .cmd=SC3K_CMD_PLACE_BUILDING, .subtype=0x00e8},
          {.label="Clear", .cmd=SC3K_CMD_BULLDOZE_RECT, .icon=0x600au}}},
-    {.count = 2, .items = {{.label="Smog", .overlay=SC3K_OVERLAY_POLLUTION, .icon=0xa001u},
+    {.count = 3, .items = {{.label="Landmarks", .dialog=SC3K_DIALOG_LANDMARKS}, {.label="Smog", .overlay=SC3K_OVERLAY_POLLUTION, .icon=0xa001u},
          {.label="Flow", .overlay=SC3K_OVERLAY_TRAFFIC, .icon=0xa003u}}},
     {0},
-    {.count = 7, .items = {{.label="Taxes", .panel=SC3K_PANEL_TAXES, .icon=0x8001u},
-         {.label="Dist.", .panel=SC3K_PANEL_DISTRICTS, .icon=0x8002u}, {.label="Trade", .panel=SC3K_PANEL_TRADE, .icon=0x8003u},
-         {.label="Flow", .overlay=SC3K_OVERLAY_TRAFFIC, .icon=0x8004u}, {.label="Value", .overlay=SC3K_OVERLAY_LAND_VALUE, .icon=0x8005u},
-         {.label="Smog", .overlay=SC3K_OVERLAY_POLLUTION, .icon=0x8010u}, {.label="Query", .query=true, .icon=0x8011u}}}
+    {.count = 7, .items = {{.label="Budget", .dialog=SC3K_DIALOG_BUDGET}, {.label="Charts", .dialog=SC3K_DIALOG_CHARTS},
+         {.label="Maps", .dialog=SC3K_DIALOG_DATAMAPS}, {.label="Advis.", .dialog=SC3K_DIALOG_ADVISORS},
+         {.label="Ords.", .dialog=SC3K_DIALOG_ORDINANCES}, {.label="Loans", .dialog=SC3K_DIALOG_LOANS_DEALS},
+         {.label="Query", .query=true, .icon=0x8011u}}}
 };
 
 static const uint32_t overlay_presets[] = {0, SC3K_OVERLAY_TRAFFIC, SC3K_OVERLAY_LAND_VALUE,
@@ -220,6 +271,7 @@ static hud_layout_t hud_layout(int w, int h, int active_drawer)
 
 bool sc3k_ui_point_over_hud(const sc3k_ui_state_t *ui, int fb_w, int fb_h, int sx, int sy)
 {
+    if (ui && ui->active_dialog != SC3K_DIALOG_NONE) return true;
     if (sx < 0 || sx >= fb_w || sy < 0 || sy >= fb_h) return false;
     const sc3k_ui_ctrl_t *c = ui ? &ui->ctrl : NULL;
     if (c && (c->menu_open || c->attach_open || c->query_popup_open)) return true;
@@ -366,6 +418,27 @@ static sc3k_ui_rect_t modal_confirm(sc3k_ui_rect_t modal)
         modal.y + modal.h - size - margin, size, size};
 }
 
+static sc3k_ui_rect_t query_hist_button(sc3k_ui_rect_t modal)
+{
+    sc3k_ui_rect_t r = modal_confirm(modal);
+    r.x -= r.w + 4;
+    return r;
+}
+
+static sc3k_ui_rect_t query_sign_button(sc3k_ui_rect_t modal)
+{
+    sc3k_ui_rect_t r = query_hist_button(modal);
+    r.x -= r.w + 4;
+    return r;
+}
+
+static bool query_can_toggle_historical(const sc3k_ui_state_t *ui, const sc3k_city_state_t *city)
+{
+    int x = ui->ctrl.query_tile_x, y = ui->ctrl.query_tile_y;
+    return !ui->net_multiplayer && ui->sim_ext && city && x >= 0 && y >= 0 &&
+           x < SC3K_MAX_SIZE && y < SC3K_MAX_SIZE && city->building_id[y][x] != 0;
+}
+
 bool sc3k_ui_layout_rects(const sc3k_ui_state_t *ui, int w, int h, sc3k_ui_rect_t *tabs, sc3k_ui_rect_t *dec, sc3k_ui_rect_t *inc, size_t max, sc3k_ui_rect_t *menu, sc3k_ui_rect_t *confirm)
 {
     if (tabs) memset(tabs, 0, 6 * sizeof(*tabs));
@@ -418,6 +491,24 @@ static bool minimap_tile(sc3k_ui_rect_t map, int sx, int sy, int n, int *x, int 
     if (x) *x = clamp_int((67 * (rise + dy) - dx * rise) * n / denominator, 0, n - 1);
     if (z) *z = clamp_int((67 * (rise + dy) + dx * rise) * n / denominator, 0, n - 1);
     return true;
+}
+
+bool sc3k_ui_point_on_minimap(const sc3k_ui_state_t *ui, int w, int h, int x, int y)
+{
+    hud_layout_t hl = hud_layout(w, h, ui ? ui->ctrl.active_drawer : -1);
+    for (int i = 0; i < MAP_BUTTONS; ++i)
+        if (hit(hl.map_buttons[i], x, y)) return false;
+    int tx = 0, tz = 0;
+    return minimap_tile(hl.map, x, y, 1, &tx, &tz);
+}
+
+static void camera_jump(sc3k_ui_state_t *ui, float x, float z)
+{
+    float dx = x - ui->viewports[0].cam_x, dz = z - ui->viewports[0].cam_z;
+    ui->cam_glide_x[0] = x; ui->cam_glide_z[0] = z;
+    ui->cam_glide_active[0] = dx * dx + dz * dz > 4.0f;
+    ui->cam_vel_x[0] = ui->cam_vel_z[0] = 0.0f;
+    ui->viewports[0].cam_x = x; ui->viewports[0].cam_z = z;
 }
 
 static void update_device(sc3k_ui_ctrl_t *c, const sc3k_ui_event_t *ev)
@@ -596,6 +687,10 @@ bool sc3k_ui_handle_event(sc3k_ui_state_t *ui, sc3k_city_state_t *city, sc3k_wor
 {
     if (!ui || !ev) return false;
     ui->last_meta_edit.kind = SC3K_POLL_EDIT_NONE;
+    if (ui->active_dialog != SC3K_DIALOG_NONE) {
+        sc3k_ui_dialog_handle_event(ui, city, meta, ev, w, h);
+        return true;
+    }
     sc3k_ui_ctrl_t *c = &ui->ctrl;
     if (c->attach_open) return sc3k_ui_attach_handle_event(ui, city, meta, ev, w, h);
     if (c->query_popup_open) {
@@ -605,6 +700,24 @@ bool sc3k_ui_handle_event(sc3k_ui_state_t *ui, sc3k_city_state_t *city, sc3k_wor
         }
         if (ev->kind == SC3K_UI_EV_TOUCH_TAP || ev->kind == SC3K_UI_EV_MOUSE_CLICK) {
             sc3k_ui_rect_t qmodal = query_modal_rect(ui, w, h);
+            int x = c->query_tile_x, y = c->query_tile_y;
+            if (!ui->net_multiplayer && ui->sim_ext && city && x >= 0 && y >= 0 &&
+                x < SC3K_MAX_SIZE && y < SC3K_MAX_SIZE && hit(query_sign_button(qmodal), ev->x, ev->y)) {
+                if (!sc3k_sim_ext_remove_signpost(ui->sim_ext, (uint16_t)x, (uint16_t)y)) {
+                    char name[96] = "District Landmark";
+                    uint16_t building = city->building_id[y][x];
+                    if (building && (!sc3k_assets_get_building_name(ui->assets, building, name, sizeof(name)) || !name[0]))
+                        snprintf(name, sizeof(name), "District Landmark");
+                    (void)sc3k_sim_ext_set_signpost(ui->sim_ext, (uint16_t)x, (uint16_t)y, name);
+                }
+                sc3k_ui_push_sfx(ui, SC3K_SFX_CHECKBOX);
+                return true;
+            }
+            if (query_can_toggle_historical(ui, city) && hit(query_hist_button(qmodal), ev->x, ev->y)) {
+                sc3k_sim_ext_toggle_historical(ui->sim_ext, (uint16_t)c->query_tile_x, (uint16_t)c->query_tile_y);
+                sc3k_ui_push_sfx(ui, SC3K_SFX_CHECKBOX);
+                return true;
+            }
             if (hit(modal_confirm(qmodal), ev->x, ev->y) || !hit(qmodal, ev->x, ev->y))
                 c->query_popup_open = false;
             return true;
@@ -616,7 +729,7 @@ bool sc3k_ui_handle_event(sc3k_ui_state_t *ui, sc3k_city_state_t *city, sc3k_wor
     int count = count_items(c->active_panel);
     c->focus_index = clamp_int(c->focus_index, 0, count - 1);
     switch (ev->kind) {
-    case SC3K_UI_EV_OPEN_MENU: c->menu_open = !c->menu_open; return true;
+    case SC3K_UI_EV_OPEN_MENU: c->menu_open = !c->menu_open; sc3k_ui_push_sfx(ui, c->menu_open ? SC3K_SFX_CLICK : SC3K_SFX_CLOSE); return true;
     case SC3K_UI_EV_TAB_PREV: case SC3K_UI_EV_TAB_NEXT:
         c->active_panel = (sc3k_ui_panel_id_t)(1 + wrap((int)c->active_panel - 1 + (ev->kind == SC3K_UI_EV_TAB_NEXT ? 1 : -1), 6)); c->menu_open = true; c->focus_index = 0; return true;
     case SC3K_UI_EV_NAV_UP: case SC3K_UI_EV_NAV_DOWN:
@@ -624,6 +737,7 @@ bool sc3k_ui_handle_event(sc3k_ui_state_t *ui, sc3k_city_state_t *city, sc3k_wor
     case SC3K_UI_EV_NAV_LEFT: case SC3K_UI_EV_NAV_RIGHT: case SC3K_UI_EV_ACCEPT:
         adjust_item(ui, city, meta, c->focus_index, ev->kind == SC3K_UI_EV_NAV_LEFT ? -1 : 1); return true;
     case SC3K_UI_EV_BACK:
+        if (c->radial_open || c->menu_open || c->active_drawer >= 0) sc3k_ui_push_sfx(ui, SC3K_SFX_CLOSE);
         if (c->radial_open) c->radial_open = false;
         else if (c->menu_open) c->menu_open = false;
         else if (c->active_drawer >= 0) c->active_drawer = -1;
@@ -651,15 +765,16 @@ bool sc3k_ui_handle_event(sc3k_ui_state_t *ui, sc3k_city_state_t *city, sc3k_wor
         sc3k_ui_rect_t tabs[6], dec[14], inc[14], menu, confirm;
         if (!sc3k_ui_layout_rects(ui, w, h, tabs, dec, inc, 14, &menu, &confirm)) return false;
         if (c->menu_open) {
-            if (hit(confirm, ev->x, ev->y)) { c->menu_open = false; return true; }
+            if (hit(confirm, ev->x, ev->y)) { sc3k_ui_push_sfx(ui, SC3K_SFX_CLOSE); c->menu_open = false; return true; }
             for (int i = 0; i < 6; ++i) if (hit(tabs[i], ev->x, ev->y)) { c->active_panel = (sc3k_ui_panel_id_t)(i + 1); c->focus_index = 0; return true; }
             for (int i = 0; i < count; ++i) if (hit(dec[i], ev->x, ev->y) || hit(inc[i], ev->x, ev->y)) { c->focus_index = i; adjust_item(ui, city, meta, i, hit(dec[i], ev->x, ev->y) ? -1 : 1); return true; }
             return true;
         }
         hud_layout_t hl = hud_layout(w, h, c->active_drawer);
         for (int i = 0; i < PILL_COUNT; ++i) if (hit(hl.pills[i], ev->x, ev->y)) {
+            sc3k_ui_push_sfx(ui, SC3K_SFX_CLICK);
             if (i == OPTIONS_PILL) { c->menu_open = !c->menu_open; c->active_drawer = -1; }
-            else if (i == 6) { c->active_panel = SC3K_PANEL_TAXES; c->menu_open = true; c->active_drawer = -1; }
+            else if (i == 6) { c->active_drawer = -1; sc3k_ui_dialog_open(ui, SC3K_DIALOG_DISASTERS); }
             else c->active_drawer = c->active_drawer == i ? -1 : (int8_t)i;
             return true;
         }
@@ -669,7 +784,9 @@ bool sc3k_ui_handle_event(sc3k_ui_state_t *ui, sc3k_city_state_t *city, sc3k_wor
             for (int j = 0; j < drawers[c->active_drawer].count; ++j)
                 if (hit(hl.tools[j], ev->x, ev->y)) { item = &drawers[c->active_drawer].items[j]; break; }
             if (item) {
-                if (item->panel != SC3K_PANEL_NONE) { c->active_panel = item->panel; c->menu_open = true; c->active_drawer = -1; return true; }
+                sc3k_ui_push_sfx(ui, SC3K_SFX_CLICK);
+                if (item->dialog != SC3K_DIALOG_NONE) { c->active_drawer = -1; sc3k_ui_dialog_open(ui, item->dialog); return true; }
+                else if (item->panel != SC3K_PANEL_NONE) { c->active_panel = item->panel; c->menu_open = true; c->active_drawer = -1; return true; }
                 else if (item->overlay != 0) { ui->viewports[0].overlay_mask ^= item->overlay; return true; }
                 else if (item->query) { c->query_mode = !c->query_mode; c->active_drawer = -1; return true; }
                 else { c->active_tool_cmd = item->cmd; c->active_tool_subtype = item->subtype; c->tool_selection_pending = true; c->query_mode = false; c->active_drawer = -1; return true; }
@@ -683,24 +800,38 @@ bool sc3k_ui_handle_event(sc3k_ui_state_t *ui, sc3k_city_state_t *city, sc3k_wor
                 break;
             }
         }
-        if (hit(hl.dock_buttons[PAUSE_BTN], ev->x, ev->y)) ui->sim_paused = true;
-        else if (hit(hl.dock_buttons[PLAY_BTN], ev->x, ev->y)) ui->sim_paused = false;
-        else if (hit(hl.dock_buttons[SPEED_BTN], ev->x, ev->y)) { ui->sim_speed = (ui->sim_speed % 3u) + 1u; ui->sim_paused = false; }
-        else if (hit(hl.dock_buttons[QUERY_BTN], ev->x, ev->y)) c->query_mode = !c->query_mode;
-        else if (map_button == ZOOM_IN) ui->viewports[0].zoom = (uint8_t)clamp_int(ui->viewports[0].zoom + 1, 0, 4);
-        else if (map_button == ZOOM_OUT) ui->viewports[0].zoom = (uint8_t)clamp_int(ui->viewports[0].zoom - 1, 0, 4);
-        else if (map_button == ROTATE_LEFT) ui->viewports[0].rot = (uint8_t)((ui->viewports[0].rot + 3u) & 3u);
-        else if (map_button == ROTATE_RIGHT) ui->viewports[0].rot = (uint8_t)((ui->viewports[0].rot + 1u) & 3u);
+        if (hit(hl.dock_buttons[PAUSE_BTN], ev->x, ev->y)) { ui->sim_paused = true; sc3k_ui_push_sfx(ui, SC3K_SFX_PAUSE); }
+        else if (hit(hl.dock_buttons[PLAY_BTN], ev->x, ev->y)) { ui->sim_paused = false; sc3k_ui_push_sfx(ui, SC3K_SFX_PLAY); }
+        else if (hit(hl.dock_buttons[SPEED_BTN], ev->x, ev->y)) { ui->sim_speed = (ui->sim_speed % 3u) + 1u; ui->sim_paused = false; sc3k_ui_push_sfx(ui, SC3K_SFX_SPEED); }
+        else if (hit(hl.dock_buttons[QUERY_BTN], ev->x, ev->y)) { c->query_mode = !c->query_mode; sc3k_ui_push_sfx(ui, SC3K_SFX_CLICK); }
+        else if (map_button == ZOOM_IN) { ui->viewports[0].zoom = (uint8_t)clamp_int(ui->viewports[0].zoom + 1, 0, 4); sc3k_ui_push_sfx(ui, SC3K_SFX_ZOOM_IN); }
+        else if (map_button == ZOOM_OUT) { ui->viewports[0].zoom = (uint8_t)clamp_int(ui->viewports[0].zoom - 1, 0, 4); sc3k_ui_push_sfx(ui, SC3K_SFX_ZOOM_OUT); }
+        else if (map_button == ROTATE_LEFT) { ui->viewports[0].rot = (uint8_t)((ui->viewports[0].rot + 3u) & 3u); sc3k_ui_push_sfx(ui, SC3K_SFX_ROTATE); }
+        else if (map_button == ROTATE_RIGHT) { ui->viewports[0].rot = (uint8_t)((ui->viewports[0].rot + 1u) & 3u); sc3k_ui_push_sfx(ui, SC3K_SFX_ROTATE); }
         else if (map_button == LAYERS) {
+            sc3k_ui_push_sfx(ui, SC3K_SFX_CLICK);
             size_t preset = 0;
             while (preset + 1 < sizeof(overlay_presets) / sizeof(overlay_presets[0]) && overlay_presets[preset] != ui->viewports[0].overlay_mask) ++preset;
             ui->viewports[0].overlay_mask = overlay_presets[(preset + 1) % (sizeof(overlay_presets) / sizeof(overlay_presets[0]))];
-        } else if (hit(hl.news, ev->x, ev->y)) { c->active_panel = SC3K_PANEL_TOOLS; c->menu_open = true; c->active_drawer = -1; return true; }
+        } else if (hit(hl.fields[1], ev->x, ev->y)) { sc3k_ui_dialog_open(ui, SC3K_DIALOG_BUDGET); return true; }
+        else if (hit(hl.ticker, ev->x, ev->y) || hit(hl.news, ev->x, ev->y)) {
+            sc3k_ui_push_sfx(ui, SC3K_SFX_NEWS_CLICK);
+            if (hit(hl.ticker, ev->x, ev->y) && ui->sim_ext) {
+                for (unsigned i = 0; i < SC3K_MAX_DISASTERS; ++i) {
+                    const sc3k_disaster_node_t *d = &ui->sim_ext->disasters[i];
+                    if (d->active) {
+                        camera_jump(ui, (float)d->x, (float)d->y);
+                        return true;
+                    }
+                }
+                if (ui->sim_ext->petition.active) { sc3k_ui_dialog_open(ui, SC3K_DIALOG_PETITION); return true; }
+            }
+            sc3k_ui_dialog_open(ui, SC3K_DIALOG_ADVISORS); return true;
+        }
         else {
             int tx, tz;
             if (minimap_tile(hl.map, ev->x, ev->y, map_size(meta ? meta : ui->world_meta), &tx, &tz)) {
-                ui->viewports[0].cam_x = (float)tx + 0.5f;
-                ui->viewports[0].cam_z = (float)tz + 0.5f;
+                camera_jump(ui, (float)tx + 0.5f, (float)tz + 0.5f);
             }
         }
         return sc3k_ui_point_over_hud(ui, w, h, ev->x, ev->y);
@@ -863,6 +994,27 @@ void sc3k_ui_update_ticker(sc3k_ui_state_t *ui, const sc3k_city_state_t *city, c
     unsigned map_size = meta ? (unsigned)meta->active_map_size : 0u;
     const char *speed_status = ui->sim_paused ? "PAUSED" : ui->sim_speed <= 1 ? "TURTLE"
                              : ui->sim_speed == 2 ? "LLAMA" : "CHEETAH";
+    static const char *const headlines[] = {
+        "LLAMA SHORTAGE REPORTED DOWNTOWN", "BROCCOLI LOBBY DEMANDS SUBSIDIES",
+        "RETICULATING SPLINES AT RECORD SPEED", "SIMS PRAISE NEW GREEN BOULEVARDS"
+    };
+    const char *headline;
+    int headline_slot;
+    ui->ticker_rot_timer = fmodf(ui->ticker_rot_timer + (float)dt, 70000.0f);
+    if (ui->sim_ext && ui->sim_ext->latest_headline[0]) {
+        headline = ui->sim_ext->latest_headline;
+        headline_slot = 0;
+    } else {
+        unsigned slot = (unsigned)(ui->ticker_rot_timer / 10000.0f);
+        headline_slot = (int)slot + 1;
+        headline = slot == 0 && ui->sim_ext && ui->sim_ext->power_brownout ? "POWER BROWNOUT WARNING" :
+                   slot == 1 && ui->sim_ext && ui->sim_ext->garbage_overflow ? "GARBAGE OVERFLOW WARNING" :
+                   slot == 2 && ui->sim_ext && ui->sim_ext->aura >= 50 ? "CITIZENS PRAISE CITY QUALITY OF LIFE" :
+                   headlines[slot % (sizeof(headlines) / sizeof(headlines[0]))];
+        if (headline != headlines[slot % (sizeof(headlines) / sizeof(headlines[0]))])
+            headline_slot += 7;
+    }
+    char cand[sizeof(ui->ctrl.ticker_text)];
     if (ui->city_info.valid) {
         char ytd_status[48] = "";
         if (meta && meta->ruleset == SC3K_RULESET_CLASSIC_3000) {
@@ -872,19 +1024,29 @@ void sc3k_ui_update_ticker(sc3k_ui_state_t *ui, const sc3k_city_state_t *city, c
             (void)snprintf(ytd_status, sizeof(ytd_status), "  |  YTD: %c\xC2\xA7%s",
                            ytd < 0 ? '-' : '+', ytd < 0 ? ytd_buf + 1 : ytd_buf);
         }
-        (void)snprintf(ui->ctrl.ticker_text, sizeof(ui->ctrl.ticker_text),
-                       "%s  |  MAYOR: %s  |  DATE: %s  |  POP: %s  |  FUNDS: \xC2\xA7%s%s"
+        (void)snprintf(cand, sizeof(cand),
+                       "%.96s  |  %.48s  |  MAYOR: %.32s  |  DATE: %s  |  POP: %s  |  FUNDS: \xC2\xA7%s%s"
                        "  |  TAX: R%u/C%u/I%u%%  |  %s  |  MAP: %u  |  %s",
-                       ui->city_info.city_name[0] ? ui->city_info.city_name : "CITY",
+                       headline, ui->city_info.city_name[0] ? ui->city_info.city_name : "CITY",
                        ui->city_info.mayor_name[0] ? ui->city_info.mayor_name : "UNKNOWN",
                        date_buf, pop_buf, funds_buf, ytd_status, r_tax, c_tax, i_tax, ruleset,
                        map_size, speed_status);
     } else {
-        (void)snprintf(ui->ctrl.ticker_text, sizeof(ui->ctrl.ticker_text),
-                       "POP: %s  |  FUNDS: \xC2\xA7%s  |  DATE: %s  |  TAX: R%u/C%u/I%u%%"
+        (void)snprintf(cand, sizeof(cand),
+                       "%.96s  |  POP: %s  |  FUNDS: \xC2\xA7%s  |  DATE: %s  |  TAX: R%u/C%u/I%u%%"
                        "  |  %s  |  MAP: %u  |  %s",
-                       pop_buf, funds_buf, date_buf, r_tax, c_tax, i_tax, ruleset, map_size,
+                       headline, pop_buf, funds_buf, date_buf, r_tax, c_tax, i_tax, ruleset, map_size,
                        speed_status);
+    }
+    if (headline_slot != ui->ticker_last_slot ||
+        (headline_slot == 0 && strcmp(ui->ticker_last_custom, headline) != 0)) {
+        ui->ctrl.ticker_scroll = 0;
+    }
+    ui->ticker_last_slot = headline_slot;
+    if (headline_slot == 0)
+        snprintf(ui->ticker_last_custom, sizeof(ui->ticker_last_custom), "%s", headline);
+    if (strcmp(ui->ctrl.ticker_text, cand) != 0) {
+        memcpy(ui->ctrl.ticker_text, cand, strlen(cand) + 1);
     }
     ui->ctrl.ticker_scroll += dt;
 }
@@ -962,20 +1124,36 @@ static void box(uint32_t *fb, int w, int h, int x, int y, int bw, int bh, uint32
     int64_t xx = (int64_t)x + bw, yy = (int64_t)y + bh;
     int x1 = xx < 0 ? 0 : xx > w ? w : (int)xx;
     int y1 = yy < 0 ? 0 : yy > h ? h : (int)yy;
-    for (int j = y0; j < y1; ++j) for (int i = x0; i < x1; ++i) fb[(size_t)j * (size_t)w + (size_t)i] = color;
+    if (x0 >= x1 || y0 >= y1) return;
+#if defined(__SSE2__)
+    __m128i pixels = _mm_set1_epi32((int)color);
+#elif defined(__ARM_NEON)
+    uint32x4_t pixels = vdupq_n_u32(color);
+#endif
+    for (int j = y0; j < y1; ++j) {
+        uint32_t *row = fb + (size_t)j * (size_t)w;
+        int i = x0;
+#if defined(__SSE2__)
+        for (; i <= x1 - 4; i += 4) _mm_storeu_si128((__m128i *)(void *)(row + i), pixels);
+#elif defined(__ARM_NEON)
+        for (; i <= x1 - 4; i += 4) vst1q_u32(row + i, pixels);
+#endif
+        for (; i < x1; ++i) row[i] = color;
+    }
 }
 static uint32_t blend(uint32_t bg, uint32_t fg, unsigned a)
 {
     uint32_t result = 0xff000000u;
     for (int shift = 0; shift < 24; shift += 8) {
         unsigned b = (bg >> shift) & 255u, f = (fg >> shift) & 255u;
-        result |= ((b * (255u - a) + f * a) / 255u) << shift;
+        unsigned v = b * (255u - a) + f * a;
+        result |= ((v + 1u + (v >> 8)) >> 8) << shift;
     }
     return result;
 }
 static void text_draw_clipped(uint32_t *fb,int w,int h,sc3k_ui_rect_t clip,int x,int y,const char *s,uint32_t color)
 {
-    for (; *s && x < w; ++s) {
+    for (; s && *s && x < w; ++s) {
         unsigned char ch = (unsigned char)*s;
         if (ch == 0xC2u && (unsigned char)s[1] == 0xA7u) {
             ch = 0xA7u;
@@ -984,13 +1162,15 @@ static void text_draw_clipped(uint32_t *fb,int w,int h,sc3k_ui_rect_t clip,int x
         uint8_t g[5];
         glyph(ch, g);
         for(int py=0;py<7;py++)for(int px=0;px<5;px++)if(g[px]&(1u<<py)){int dx=x+px,dy=y+py;
-            if(dx>=0&&dy>=0&&dx<w&&dy<h&&dx>=clip.x&&dy>=clip.y&&dx<clip.x+clip.w&&dy<clip.y+clip.h)fb[(size_t)dy*w+dx]=color;}
+            if(dx>=0&&dy>=0&&dx<w&&dy<h&&dx>=clip.x&&dy>=clip.y&&(int64_t)dx<(int64_t)clip.x+clip.w&&(int64_t)dy<(int64_t)clip.y+clip.h)fb[(size_t)dy*w+dx]=color;}
         if (x > INT32_MAX - 6) break;
         x += 6;
     }
 }
 static void text_draw_sharp(uint32_t *fb,int w,int h,int x,int y,const char *s,uint32_t color)
 { text_draw_clipped(fb,w,h,(sc3k_ui_rect_t){0,0,w,h},x,y,s,color); }
+void sc3k_ui_signpost_text(uint32_t *fb, int w, int h, int x, int y, int clip_x, int clip_y, int clip_w, int clip_h, const char *text)
+{ text_draw_clipped(fb, w, h, (sc3k_ui_rect_t){clip_x, clip_y, clip_w, clip_h}, x, y, text, 0xff402810u); }
 static int utf8_glyph_count(const char *s)
 {
     int n = 0;
@@ -1007,6 +1187,10 @@ static void text_draw_clipped_cell(uint32_t *fb, int w, int h, sc3k_ui_rect_t cl
                                    int x, int y, const char *s, int cell, uint32_t color)
 {
     cell = clamp_int(cell, 1, 4);
+    if (cell == 1) {
+        text_draw_clipped(fb, w, h, clip, x, y, s, color);
+        return;
+    }
     for (; s && *s && x < w; ++s) {
         unsigned char ch = (unsigned char)*s;
         if (ch == 0xC2u && (unsigned char)s[1] == 0xA7u) { ch = 0xA7u; ++s; }
@@ -1233,6 +1417,7 @@ static void draw_rci_and_dock(uint32_t *fb,int w,int h,const sc3k_city_state_t *
     snprintf(buf,sizeof(buf),"Pop: %s",pop);text_center_cell(fb,w,h,hl.fields[1],buf,cell,0xff501c14u);
     snprintf(buf,sizeof(buf),"\xC2\xA7 %s",funds);text_center_cell(fb,w,h,hl.fields[2],buf,cell,0xff501c14u);
     text_center_cell(fb,w,h,hl.fields[3],date,cell,0xff501c14u);
+    if(ui->time_of_day)text_draw_clipped_cell(fb,w,h,hl.fields[3],hl.fields[3].x+2,hl.fields[3].y+2,ui->time_of_day==1?"DUSK":"NIGHT",1,0xff501c14u);
     const uint32_t ids[]={0x52fb06ebu,0x52fb06ecu,0x52fb06e4u,0x52fb06eau};
     const int sw[]={22,26,48,40},sh[]={22,22,23,39};
     for(int i=0;i<DOCK_BUTTONS;i++){
@@ -1254,7 +1439,7 @@ static void draw_rci_and_dock(uint32_t *fb,int w,int h,const sc3k_city_state_t *
 
 static void render_query_popup(uint32_t *fb,int w,int h,const sc3k_city_state_t *city,const sc3k_ui_state_t *ui)
 {
-    enum { QUERY_ROWS = 6 };
+    enum { QUERY_ROWS = 7 };
     sc3k_ui_rect_t modal = query_modal_rect(ui, w, h);
     sc3k_ui_rect_t confirm = modal_confirm(modal);
     int bottom = confirm.y > modal.y ? confirm.y : modal.y + modal.h;
@@ -1269,11 +1454,23 @@ static void render_query_popup(uint32_t *fb,int w,int h,const sc3k_city_state_t 
     box(fb,w,h,modal.x,modal.y,modal.w,title_h,0xfff07e64u);
     text_center_cell(fb,w,h,(sc3k_ui_rect_t){modal.x,modal.y,modal.w,title_h},"Tile Query",ms,0xfffff6f4u);
     int x=ui->ctrl.query_tile_x,y=ui->ctrl.query_tile_y; char line[96];
-    unsigned height=0,water=0,power=0,pipe=0,zone=0,land=0,pollution=0,traffic=0;uint16_t building=0;
-    if(city&&x<SC3K_MAX_SIZE&&y<SC3K_MAX_SIZE){height=city->terrain_height[y][x];power=!!(city->utility_mask[y][x]&1u);water=!!(city->utility_mask[y][x]&2u);pipe=!!(city->utility_mask[y][x]&4u);zone=city->zone_type[y][x];building=city->building_id[y][x];land=city->land_value[y][x];pollution=city->pollution[y][x];traffic=city->traffic[y][x];}
+    unsigned height=0,water=0,power=0,pipe=0,zone=0,land=0,pollution=0,traffic=0,wealth=0,crime=0,owner=0;int aura=0;uint16_t building=0;
+    if(city&&x>=0&&y>=0&&x<SC3K_MAX_SIZE&&y<SC3K_MAX_SIZE){height=city->terrain_height[y][x];power=!!(city->utility_mask[y][x]&1u);water=!!(city->utility_mask[y][x]&2u);pipe=!!(city->utility_mask[y][x]&4u);zone=city->zone_type[y][x];building=city->building_id[y][x];land=city->land_value[y][x];pollution=city->pollution[y][x];traffic=city->traffic[y][x];wealth=city->wealth_tier[y][x];crime=city->crime[y][x];owner=city->cadastral_owner[y/SC3K_CHUNK_SIZE][x/SC3K_CHUNK_SIZE];if(ui->sim_ext)aura=sc3k_sim_ext_aura_at(ui->sim_ext,city,(unsigned)x,(unsigned)y);}
     const char *rows[QUERY_ROWS];
     snprintf(line,sizeof(line),"Tile (%d, %d)  Height %u",x,y,height);rows[0]=line;
-    char data[6][64];snprintf(data[0],64,"Water %s  Power %s  Pipe %s",water?"Yes":"No",power?"Yes":"No",pipe?"Yes":"No");snprintf(data[1],64,"Zone %u  Building 0x%04x",zone,building);snprintf(data[2],64,"Land value %u",land);snprintf(data[3],64,"Pollution %u",pollution);snprintf(data[4],64,"Traffic %u",traffic);
+    const char *zones[]={"None","Res","Com","Ind","Sub"};const char *tiers[]={"None","Low","Med","High"};
+    char data[6][96],bname[96];snprintf(data[0],sizeof(data[0]),"Water %s  Power %s  Pipe %s",water?"Yes":"No",power?"Yes":"No",pipe?"Yes":"No");
+    if(building && sc3k_assets_get_building_name(ui->assets,building,bname,sizeof(bname)))
+        snprintf(data[1],sizeof(data[1]),"Zone %s  Wealth %s  Building %.48s",zone<5?zones[zone]:"None",wealth<4?tiers[wealth]:"High",bname);
+    else snprintf(data[1],sizeof(data[1]),"Zone %s  Wealth %s  Building %04x",zone<5?zones[zone]:"None",wealth<4?tiers[wealth]:"High",building);
+    snprintf(data[2],sizeof(data[2]),"Land %u  Pollution %u",land,pollution);snprintf(data[3],sizeof(data[3]),"Traffic %u  Crime %u",traffic,crime);if(ui->net_multiplayer)snprintf(data[4],sizeof(data[4]),"Aura %d  Owner %u",aura,owner);else snprintf(data[4],sizeof(data[4]),"Aura %d",aura);
+    unsigned hazard = 0;
+    bool historical = false;
+    if (city && x >= 0 && y >= 0 && x < SC3K_MAX_SIZE && y < SC3K_MAX_SIZE) {
+        hazard = sc3k_sim_ext_fire_hazard_at(ui->sim_ext, city, (unsigned)x, (unsigned)y);
+        historical = sc3k_sim_ext_is_historical(ui->sim_ext, (uint16_t)x, (uint16_t)y);
+    }
+    snprintf(data[5], sizeof(data[5]), "Fire Hazard %u%s", hazard, historical ? "  [HISTORICAL]" : "");
     for(int i=0;i<QUERY_ROWS-1;i++)rows[i+1]=data[i];
     for (int i = 0; i < QUERY_ROWS; ++i) {
         int offset = clamp_int(i * row_h, 0, bh);
@@ -1283,6 +1480,16 @@ static void render_query_popup(uint32_t *fb,int w,int h,const sc3k_city_state_t 
     }
     bevel_box(fb,w,h,confirm,0xfffcb2a0u,0xffffe4dcu,0xfff07e64u);
     const sc3k_sprite_t *sp=ui_sprite(ui,0x82b9b75bu,0xc2b99d52u);if(sp)blit_sprite_scaled(fb,w,h,sp,0,0,22,22,confirm);else text_center_cell(fb,w,h,confirm,"OK",ms,0xff501c14u);
+    if (query_can_toggle_historical(ui, city)) {
+        sc3k_ui_rect_t hist = query_hist_button(modal);
+        bevel_box(fb,w,h,hist,0xfffcb2a0u,0xffffe4dcu,0xfff07e64u);
+        text_center_cell(fb,w,h,hist,"HIST",fit_text_cell(ms,hist,"HIST"),0xff501c14u);
+    }
+    if (!ui->net_multiplayer && ui->sim_ext && city && x >= 0 && y >= 0 && x < SC3K_MAX_SIZE && y < SC3K_MAX_SIZE) {
+        sc3k_ui_rect_t sign = query_sign_button(modal);
+        bevel_box(fb,w,h,sign,0xfffcb2a0u,0xffffe4dcu,0xfff07e64u);
+        text_center_cell(fb,w,h,sign,"SIGN",fit_text_cell(ms,sign,"SIGN"),0xff501c14u);
+    }
 }
 
 static bool chunk_owned_by(const sc3k_city_state_t *city, int x, int y, uint8_t owner)
@@ -1514,4 +1721,70 @@ void sc3k_ui_render(uint32_t *fb, int w, int h, const sc3k_city_state_t *city, c
     }
     if(c->query_popup_open)render_query_popup(fb,w,h,city,ui);
     if (c->attach_open) sc3k_ui_attach_render(fb, w, h, city, ui);
+    if (ui->active_dialog != SC3K_DIALOG_NONE) sc3k_ui_dialog_render(fb, w, h, city, ui);
+    if (c->has_hover && ui->active_dialog == SC3K_DIALOG_NONE && !c->menu_open && !c->attach_open && !c->query_popup_open && w > 8 && h > 8) {
+        static const char *const pills[PILL_COUNT] = {"Landscape", "Zones", "Transport", "Utilities", "Civic", "Landmarks", "Options", "Advisors", "Files"};
+        static const char *const dock[DOCK_BUTTONS] = {"Pause (P)", "Play", "Speed (1-3)", "Query (Q)"};
+        static const char *const map[MAP_BUTTONS] = {"Zoom In (+)", "Zoom Out (-)", "Rotate CCW (Q)", "Rotate CW (E)", "Data Layers"};
+        const char *label = NULL;
+        sc3k_ui_rect_t target = {0};
+        for (int i = 0; i < PILL_COUNT; ++i)
+            if (hit(hl.pills[i], c->hover_x, c->hover_y)) { label = pills[i]; target = hl.pills[i]; break; }
+        int d = c->active_drawer;
+        if (!label && d >= 0 && d < PILL_COUNT && hl.drawer.w > 0)
+            for (int i = 0; i < drawers[d].count; ++i)
+                if (hit(hl.tools[i], c->hover_x, c->hover_y)) { label = drawers[d].items[i].label; target = hl.tools[i]; break; }
+        for (int i = 0; !label && i < DOCK_BUTTONS; ++i)
+            if (hit(hl.dock_buttons[i], c->hover_x, c->hover_y)) { label = dock[i]; target = hl.dock_buttons[i]; }
+        for (int i = 0; !label && i < MAP_BUTTONS; ++i)
+            if (hit(hl.map_buttons[i], c->hover_x, c->hover_y)) { label = map[i]; target = hl.map_buttons[i]; }
+        if (label) {
+            int tw = clamp_int((int)strlen(label) * 6 * ms + 12, 1, w - 8);
+            int th = clamp_int(7 * ms + 8, 1, h - 8);
+            int x = target.x + target.w + 4;
+            if (x + tw > w - 4) x = target.x - tw - 4;
+            sc3k_ui_rect_t tip = {clamp_int(x, 4, w - 4 - tw),
+                clamp_int(target.y + (target.h - th) / 2, 4, h - 4 - th), tw, th};
+            box(fb, w, h, tip.x, tip.y, tip.w, tip.h, 0xff3a2e26u);
+            box(fb, w, h, tip.x + 1, tip.y + 1, tip.w - 2, tip.h - 2, 0xfff5eee8u);
+            text_center_cell(fb, w, h, tip, label, ms, 0xff3a2e26u);
+        }
+    }
+    {
+        int right = w > 96 ? w - 96 : w;
+        const char *labels[2] = {ui->sim_paused ? "PAUSED" : NULL,
+                                 ui->net_multiplayer ? (ui->net_client ? "MP CLIENT" : "MP HOST") : NULL};
+        const uint32_t fills[2] = {0xff382820u, 0xff203448u};
+        const uint32_t inks[2] = {0xffffd880u, 0xff90e0ffu};
+        for (int i = 0; i < 2; ++i) if (labels[i]) {
+            int width = (int)strlen(labels[i]) * 6 + 12;
+            right -= width + 6;
+            sc3k_ui_rect_t badge = {right, 10, width, 15};
+            box(fb, w, h, badge.x, badge.y, badge.w, badge.h, fills[i]);
+            text_center_cell(fb, w, h, badge, labels[i], 1, inks[i]);
+        }
+    }
+    if (ui->local_dragging && ui->active_dialog == SC3K_DIALOG_NONE) {
+        int dx = abs((int)ui->local_drag_end_x - (int)ui->local_drag_start_x) + 1;
+        int dz = abs((int)ui->local_drag_end_y - (int)ui->local_drag_start_y) + 1;
+        char label[64] = "";
+        if (ui->local_drag_cmd_kind == SC3K_CMD_BUILD_LINE)
+            snprintf(label, sizeof(label), "%d TILES", dx > dz ? dx : dz);
+        else if (ui->local_drag_cmd_kind == SC3K_CMD_PAINT_RECT ||
+                 ui->local_drag_cmd_kind == SC3K_CMD_BULLDOZE_RECT ||
+                 ui->local_drag_cmd_kind == SC3K_CMD_TERRAFORM)
+            snprintf(label, sizeof(label), "%dx%d (%lld TILES)", dx, dz, (long long)dx * dz);
+        if (label[0]) {
+            int width = clamp_int((int)strlen(label) * 6 + 12, 1, w);
+            sc3k_ui_rect_t badge = {(w - width) / 2, 38, width, 15};
+            box(fb, w, h, badge.x, badge.y, badge.w, badge.h, 0xff382820u);
+            text_center_cell(fb, w, h, badge, label, 1, 0xffffd880u);
+        }
+    }
+    if (ui->toast_ttl_ms && ui->toast_msg[0]) {
+        int width = clamp_int((int)strlen(ui->toast_msg) * 6 * ms + 20, 1, w);
+        sc3k_ui_rect_t banner = {(w - width) / 2, 12, width, 7 * ms + 12};
+        bevel_box(fb, w, h, banner, 0xffe6c58cu, 0xffffe5b0u, 0xff654523u);
+        text_center_cell(fb, w, h, banner, ui->toast_msg, ms, 0xff402810u);
+    }
 }

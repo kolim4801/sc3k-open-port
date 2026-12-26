@@ -34,12 +34,12 @@ project SC3K_Tests is
       "sc3k-blueprints.ads", "sc3k-blueprints.adb",
       "sc3k-commands.ads", "sc3k-commands.adb",
       "sc3k_bridge.h", "sc3k_internal.h", "codec_refpack_lzo.c",
-      "archive_ixf_dat.c", "input_unified.c", "networks_simd.c",
-      "codec_xa_audio.c", "ui_adaptive.c", "net_selfhost.c", "render_iso.c");
+      "archive_ixf_dat.c", "save_city.c", "sim_classic_ext.c", "input_unified.c", "networks_simd.c",
+      "codec_xa_audio.c", "audio_sfx.c", "ui_adaptive.c", "ui_dialogs.c", "net_selfhost.c", "render_iso.c");
    case Wrap_Heap is
       when "false" =>
-         for Source_Files use Base_Sources & ("test_abi_layout.c", "test_codecs_archive.c", "test_m2_gate.c", "test_m3_gate.c", "test_m4_gate.c", "test_m5_gate.c", "test_cross_arch_lockstep.c");
-         for Main use ("test_abi_layout.c", "test_codecs_archive.c", "test_m2_gate.c", "test_m3_gate.c", "test_m4_gate.c", "test_m5_gate.c", "test_cross_arch_lockstep.c");
+         for Source_Files use Base_Sources & ("test_abi_layout.c", "test_codecs_archive.c", "test_m2_gate.c", "test_m3_gate.c", "test_m4_gate.c", "test_m5_gate.c", "test_cross_arch_lockstep.c", "test_parity.c");
+         for Main use ("test_abi_layout.c", "test_codecs_archive.c", "test_m2_gate.c", "test_m3_gate.c", "test_m4_gate.c", "test_m5_gate.c", "test_cross_arch_lockstep.c", "test_parity.c");
          for Object_Dir use Build_Root & "/" & Arch & "/" & Mode & "/obj";
       when "true" =>
          for Source_Files use Base_Sources & ("test_m2_zero_alloc.c");
@@ -72,6 +72,7 @@ project SC3K_Tests is
       for Executable ("test_m4_gate.c") use "test_m4_gate";
       for Executable ("test_m5_gate.c") use "test_m5_gate";
       for Executable ("test_cross_arch_lockstep.c") use "test_cross_arch_lockstep";
+      for Executable ("test_parity.c") use "test_parity";
       for Executable ("test_m2_zero_alloc.c") use "test_m2_zero_alloc";
    end Builder;
 

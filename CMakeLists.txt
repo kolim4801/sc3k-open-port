@@ -86,6 +86,13 @@ foreach(mode IN ITEMS Verification Release)
         endif()
         add_test(NAME "${m5_gate_test_name}"
             COMMAND "${test_build_root}/${SC3K_ARCH}/${mode}/test_m5_gate")
+        if(mode STREQUAL "Verification")
+            set(parity_test_name test_parity)
+        else()
+            set(parity_test_name test_parity_release)
+        endif()
+        add_test(NAME "${parity_test_name}"
+            COMMAND "${test_build_root}/${SC3K_ARCH}/${mode}/test_parity")
     endif()
 endforeach()
 
@@ -103,4 +110,9 @@ if(BUILD_TESTING)
             --headless --gate-m1 --load-city "Cities/Berlin, Germany.sc3")
     add_test(NAME test_m6_splitscreen_bench
         COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/bin/Release/sc3k-client" --bench-m6)
+    set_tests_properties(
+        bench_megacity_1024_release
+        test_m2_gate_release
+        test_m6_splitscreen_bench
+        PROPERTIES RUN_SERIAL TRUE)
 endif()

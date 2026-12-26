@@ -621,6 +621,63 @@ static void test_round2_ui_regressions(void)
           ui.display_population == sc3k_display_population(&ui.city_info, &state_b, &meta_b));
 }
 
+static void test_bridges_tunnels_and_underground(void)
+{
+    sc3k_sim_init(&state_a, &meta_a, 1, SC3K_RULESET_HYBRID_SC3500);
+    meta_a.active_map_size = 64;
+    meta_a.players[0].treasury_simoleons = 50000;
+    state_a.cadastral_status[0][0] = SC3K_CHUNK_OWNED_ACTIVE;
+    state_a.cadastral_owner[0][0] = 0;
+    for (int x = 5; x <= 8; ++x) state_a.utility_mask[10][x] |= SC3K_UTILITY_WATER_TILE;
+
+    CHECK(apply(1, 105, 4, 10, 9, 10) == 300);
+    for (int x = 4; x <= 9; ++x) {
+        CHECK(state_a.building_id[10][x] == 0x0022);
+        CHECK(state_a.road_flags[10][x] & 1);
+    }
+    CHECK(apply(1, 106, 4, 11, 9, 11) == 360);
+    for (int x = 4; x <= 9; ++x) {
+        CHECK(state_a.building_id[11][x] == 0x0036);
+        CHECK(state_a.utility_mask[11][x] & SC3K_UTILITY_RAIL);
+    }
+    CHECK(apply(1, 107, 12, 12, 14, 12) == 240);
+    for (int x = 12; x <= 14; ++x) CHECK(state_a.building_id[12][x] == 0x0024);
+    CHECK(apply(1, 108, 16, 12, 16, 12) == 100);
+    CHECK(state_a.building_id[12][16] == 0x2BF0);
+    CHECK((state_a.road_flags[12][16] & 5) == 5);
+    CHECK(apply(11, 0, 0, 0, 0, 0) == 0);
+    CHECK(state_a.building_id[12][16] == 0 && state_a.road_flags[12][16] == 0);
+
+    CHECK(apply(1, 103, 20, 20, 24, 20) == 25);
+    CHECK(apply(1, 104, 20, 20, 24, 20) == 200);
+    state_a.utility_mask[20][20] |= 2;
+    state_a.utility_mask[20][21] |= 2;
+
+    const size_t bytes = 320u * 240u * sizeof(uint32_t);
+    uint32_t *buf_a = calloc(1, bytes), *buf_b = calloc(1, bytes);
+    CHECK(buf_a != NULL && buf_b != NULL);
+    sc3k_render_ctx_t *ctx = buf_a ? sc3k_render_create(NULL, buf_a, 320, 240) : NULL;
+    CHECK(ctx != NULL);
+    if (ctx && buf_b) {
+        sc3k_ui_state_t ui = {.world_meta = &meta_a,
+            .viewports = {{.cam_x = 16, .cam_z = 16, .zoom = 2}}};
+        CHECK(sc3k_render_frame(ctx, &state_a, &ui));
+        sc3k_render_resize(ctx, buf_b, 320, 240);
+        ui.viewports[0].overlay_mask = SC3K_OVERLAY_UNDERGROUND;
+        CHECK(sc3k_render_frame(ctx, &state_a, &ui));
+        CHECK(memcmp(buf_a, buf_b, bytes) != 0);
+        const uint32_t overlays[] = {SC3K_OVERLAY_POWER_GRID, SC3K_OVERLAY_WATER_GRID,
+            SC3K_OVERLAY_CRIME, SC3K_OVERLAY_FIRE_HAZARD, SC3K_OVERLAY_AURA};
+        for (size_t i = 0; i < sizeof overlays / sizeof overlays[0]; ++i) {
+            ui.viewports[0].overlay_mask = overlays[i];
+            CHECK(sc3k_render_frame(ctx, &state_a, &ui));
+        }
+    }
+    sc3k_render_destroy(ctx);
+    free(buf_a);
+    free(buf_b);
+}
+
 int main(void)
 {
     adainit();
@@ -630,6 +687,7 @@ int main(void)
     test_adaptive_ui_mouse_free();
     test_round1_regressions();
     test_round2_ui_regressions();
+    test_bridges_tunnels_and_underground();
     adafinal();
     if (failures) { fprintf(stderr, "M4 gate: %d failure(s)\n", failures); return 1; }
     puts("GATE M4 PASS");

@@ -5,8 +5,10 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -138,20 +140,120 @@ typedef struct {
 
 enum { MAX_ALIAS_HOPS = 8 };
 
+typedef struct {
+    uint16_t id;
+    char name[128];
+    uint8_t tx, tz;
+    int32_t cost;
+} landmark_t;
+
+typedef struct {
+    uint16_t rci[3][3][4][3][16];
+    uint8_t rci_count[3][3][4][3];
+    uint16_t trees[32];
+    uint8_t tree_count;
+    landmark_t landmarks[32];
+    uint8_t landmark_count;
+} occ_catalog_t;
+
+typedef struct {
+    sc3k_archive_t archive;
+    uint16_t occ_id;
+    uint8_t tiles;
+    char name[64], author[48], filename[48];
+    sc3k_sprite_t *thumb, *raw_views[ROTATIONS], *sprites[ZOOMS][ROTATIONS];
+    _Atomic(const sc3k_sprite_t *) cached[ZOOMS][ROTATIONS];
+    bool thumb_tried, sprite_tried[ROTATIONS];
+} custom_bld_t;
+
 struct sc3k_assets {
     archive_node_t *archives;
     asset_slot_t *slots;
     size_t capacity;
     sprite_ref_t *occupants[UINT16_MAX + 1u];
+    uint8_t occ_tileset[UINT16_MAX + 1u];
     alias_target_t sprite_alias[UINT16_MAX + 1u];
     _Atomic(const sc3k_sprite_t *) *alias_cache[UINT16_MAX + 1u];
+    _Atomic(_Atomic(const sc3k_sprite_t *) *) occ_direct_cache[UINT16_MAX + 1u];
     uint8_t footprint[UINT16_MAX + 1u];
+    occ_catalog_t catalog;
+    custom_bld_t custom_blds[SC3K_MAX_CUSTOM_BLDS];
+    size_t custom_bld_count;
     uint32_t *palettes[5];
     uint32_t palette_ids[5];
     pthread_mutex_t sprite_mu;
     bool sprite_mu_init;
     uint64_t hash_k0, hash_k1;
 };
+
+static bool has_occ_sprite(const sc3k_assets_t *assets, uint16_t occ)
+{
+    return assets->occupants[occ] != NULL || assets->sprite_alias[occ].id != 0;
+}
+
+static unsigned catalog_density(uint16_t occ);
+
+static void catalog_rci(sc3k_assets_t *assets, uint16_t occ, unsigned zone)
+{
+    if (!has_occ_sprite(assets, occ))
+        return;
+    for (unsigned i = 0; i < assets->catalog.landmark_count; ++i)
+        if (assets->catalog.landmarks[i].id == occ)
+            return;
+    uint8_t tx, tz;
+    sc3k_assets_get_occupant_footprint(assets, occ, &tx, &tz);
+    if (tx > 4 || tz > 4)
+        return;
+    unsigned size = tx > tz ? tx : tz;
+    if (size < 1)
+        size = 1;
+    unsigned density = catalog_density(occ);
+    unsigned tileset_idx = assets->occ_tileset[occ] ? assets->occ_tileset[occ] - 1u : 0u;
+    uint8_t *count = &assets->catalog.rci_count[zone][density][size - 1][tileset_idx];
+    if (*count < 16)
+        assets->catalog.rci[zone][density][size - 1][tileset_idx][(*count)++] = occ;
+}
+
+static void catalog_landmark(sc3k_assets_t *assets, uint16_t occ, const char *name, int32_t cost)
+{
+    occ_catalog_t *catalog = &assets->catalog;
+    if (catalog->landmark_count == 32 || !has_occ_sprite(assets, occ))
+        return;
+    landmark_t *entry = &catalog->landmarks[catalog->landmark_count++];
+    entry->id = occ;
+    if (!sc3k_assets_get_building_name(assets, occ, entry->name, sizeof(entry->name)))
+        snprintf(entry->name, sizeof(entry->name), "%s", name);
+    sc3k_assets_get_occupant_footprint(assets, occ, &entry->tx, &entry->tz);
+    entry->cost = cost;
+}
+
+static void build_occ_catalog(sc3k_assets_t *assets)
+{
+    static const struct { uint16_t first, last; unsigned zone; } ranges[] = {
+        {0x0070, 0x007b, 0}, {0x0bc0, 0x0eff, 0},
+        {0x007c, 0x0083, 1}, {0x0f00, 0x12ff, 1},
+        {0x0084, 0x008f, 2}, {0x1300, 0x16ff, 2}
+    };
+    static const struct { uint16_t id; const char *name; } rewards[] = {
+        {0x00d6, "Mayor's House"}, {0x00d5, "City Hall"},
+        {0x00d7, "Courthouse"}, {0x00d9, "Country Club"},
+        {0x00da, "Stadium"}, {0x00db, "Stock Exchange"}, {0x00dc, "Space Port"}
+    };
+    for (unsigned occ = 6; occ <= 13; ++occ)
+        if (has_occ_sprite(assets, (uint16_t)occ))
+            assets->catalog.trees[assets->catalog.tree_count++] = (uint16_t)occ;
+    for (size_t i = 0; i < sizeof(rewards) / sizeof(rewards[0]); ++i)
+        catalog_landmark(assets, rewards[i].id, rewards[i].name, 0);
+    for (unsigned occ = 0x2700; occ <= 0x273f && assets->catalog.landmark_count < 32; ++occ)
+        if (has_occ_sprite(assets, (uint16_t)occ)) {
+            char fallback[32];
+            snprintf(fallback, sizeof(fallback), "Landmark 0x%04x", occ);
+            catalog_landmark(assets, (uint16_t)occ, fallback, 1000);
+        }
+    for (size_t i = 0; i < sizeof(ranges) / sizeof(ranges[0]); ++i)
+        for (unsigned occ = ranges[i].first; occ <= ranges[i].last; ++occ)
+            catalog_rci(assets, (uint16_t)occ, ranges[i].zone);
+}
 
 static uint64_t rotl64(uint64_t x, unsigned n)
 {
@@ -232,7 +334,7 @@ static bool is_attrib(const char *name)
            !strcasecmp(name, "CSAttrib_German.IXF") || !strcasecmp(name, "CSAttrib_Holidays.IXF");
 }
 
-static bool read_attrib(sc3k_assets_t *assets, const sc3k_archive_t *archive)
+static bool read_attrib(sc3k_assets_t *assets, const sc3k_archive_t *archive, uint8_t src_tileset)
 {
     for (size_t i = 0; i < archive->entry_count; ++i) {
         const sc3k_tgi_entry_t *e = &archive->entries[i];
@@ -263,8 +365,11 @@ static bool read_attrib(sc3k_assets_t *assets, const sc3k_archive_t *archive)
                 if (!assets->occupants[occ])
                     return false;
             }
-            if (!assets->occupants[occ][view].type && !assets->occupants[occ][view].instance)
+            if (!assets->occupants[occ][view].type && !assets->occupants[occ][view].instance) {
                 assets->occupants[occ][view] = ref;
+                if (!assets->occ_tileset[occ])
+                    assets->occ_tileset[occ] = src_tileset;
+            }
         }
     }
     return true;
@@ -410,8 +515,39 @@ static char *join_path(const char *dir, const char *name)
     return path;
 }
 
+static bool contains_case(const char *text, const char *needle)
+{
+    size_t len = strlen(needle);
+    for (; *text; ++text)
+        if (!strncasecmp(text, needle, len))
+            return true;
+    return false;
+}
+
 static bool add_file(sc3k_assets_t *assets, const char *path, const char *name, size_t *count)
 {
+    uint8_t src_tileset = 1;
+    if (contains_case(name, "German") || contains_case(name, "Euro") ||
+        contains_case(name, "MBE_0015"))
+        src_tileset = 2;
+    else if (contains_case(name, "Asian") || contains_case(name, "BST_0004"))
+        src_tileset = 3;
+    else {
+        for (const char *p = path; (p = strchr(p, '/')) != NULL; ++p) {
+            static const char prefix[] = "/BuildingSets/";
+            if (strncasecmp(p, prefix, sizeof(prefix) - 1))
+                continue;
+            const char *subdir = p + sizeof(prefix) - 1;
+            const char *end = strchr(subdir, '/');
+            if (end && end - subdir == 8) {
+                if (!strncasecmp(subdir, "6523f3d5", 8))
+                    src_tileset = 2;
+                else if (!strncasecmp(subdir, "e523f3fb", 8))
+                    src_tileset = 3;
+            }
+            break;
+        }
+    }
     sc3k_archive_t archive;
     errno = 0;
     if (!sc3k_archive_open(&archive, path))
@@ -428,16 +564,28 @@ static bool add_file(sc3k_assets_t *assets, const char *path, const char *name, 
     *count += archive.entry_count;
     if (node->occ_attrib)
         read_occ_attrib(assets, &archive);
-    return !is_attrib(name) || read_attrib(assets, &archive);
+    return !is_attrib(name) || read_attrib(assets, &archive, src_tileset);
 }
 
 static bool walk_resources(sc3k_assets_t *assets, const char *dir, size_t *count)
 {
+    const char *base = strrchr(dir, '/');
+    bool text_dir = strcasecmp(base ? base + 1 : dir, "Text") == 0;
     struct dirent **files;
     int n = scandir(dir, &files, NULL, alphasort);
     if (n < 0)
         return errno != ENOMEM;
     bool ok = true;
+    bool prefer_english = false;
+    if (text_dir) for (int i = 0; i < n; ++i) {
+        if (strcasecmp(files[i]->d_name, "ENGLISH") != 0) continue;
+        char *path = join_path(dir, files[i]->d_name);
+        struct stat st;
+        if (!path) { ok = false; break; }
+        prefer_english = lstat(path, &st) == 0 && S_ISDIR(st.st_mode);
+        free(path);
+        if (prefer_english) break;
+    }
     for (int i = 0; i < n; ++i) {
         const char *name = files[i]->d_name;
         if (ok && strcmp(name, ".") && strcmp(name, "..")) {
@@ -446,7 +594,7 @@ static bool walk_resources(sc3k_assets_t *assets, const char *dir, size_t *count
             if (!path)
                 ok = false;
             else if (lstat(path, &st) == 0) {
-                if (S_ISDIR(st.st_mode))
+                if (S_ISDIR(st.st_mode) && (!prefer_english || strcasecmp(name, "ENGLISH") == 0))
                     ok = walk_resources(assets, path, count);
                 else if (S_ISREG(st.st_mode))
                     ok = add_file(assets, path, name, count);
@@ -490,6 +638,254 @@ static bool fill_random_keys(uint64_t keys[2])
     return have == sizeof(uint64_t) * 2;
 }
 
+static bool bld_find_entry(const sc3k_archive_t *a, uint32_t t, uint32_t g, uint32_t i,
+                           const uint8_t **out_data, size_t *out_size)
+{
+    for (size_t n = 0; n < a->entry_count; ++n) {
+        const sc3k_tgi_entry_t *e = &a->entries[n];
+        if (e->type_id == t && e->group_id == g && e->instance_id == i) {
+            *out_data = a->mapping + e->offset;
+            *out_size = e->size;
+            return true;
+        }
+    }
+    return false;
+}
+
+static int find_custom_bld_by_occ(const sc3k_assets_t *assets, uint16_t occ)
+{
+    if (!assets) return -1;
+    for (size_t i = 0; i < assets->custom_bld_count; ++i)
+        if (assets->custom_blds[i].occ_id == occ) return (int)i;
+    return -1;
+}
+
+static void load_custom_blds(sc3k_assets_t *assets, const char *data_dir)
+{
+    char *dir = join_path(data_dir, "Buildings");
+    if (!dir) return;
+    struct dirent **entries = NULL;
+    int count = scandir(dir, &entries, NULL, alphasort);
+    for (int n = 0; n < count; ++n) {
+        const char *filename = entries[n]->d_name;
+        size_t len = strlen(filename);
+        if (assets->custom_bld_count < SC3K_MAX_CUSTOM_BLDS && len > 4 && len < sizeof(assets->custom_blds[0].filename) &&
+            !strcasecmp(filename + len - 4, ".bld")) {
+            char *path = join_path(dir, filename);
+            struct stat st;
+            custom_bld_t *b = &assets->custom_blds[assets->custom_bld_count];
+            char norm[sizeof(b->filename)];
+            uint32_t hash = 2166136261u;
+            for (size_t i = 0; i < len; ++i) {
+                unsigned char c = (unsigned char)filename[i];
+                if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + ('a' - 'A'));
+                norm[i] = (char)c;
+                hash = (hash ^ c) * 16777619u;
+            }
+            norm[len] = '\0';
+            bool duplicate = false;
+            for (size_t k = 0; k < assets->custom_bld_count; ++k) {
+                if (strcmp(assets->custom_blds[k].filename, norm) == 0) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (!duplicate && path && !stat(path, &st) && S_ISREG(st.st_mode) && sc3k_archive_open(&b->archive, path)) {
+                memcpy(b->filename, norm, len + 1);
+                unsigned slot = hash % SC3K_CUSTOM_BLD_RANGE;
+                while (find_custom_bld_by_occ(assets, (uint16_t)(SC3K_CUSTOM_BLD_BASE + slot)) >= 0)
+                    slot = (slot + 1u) % SC3K_CUSTOM_BLD_RANGE;
+                b->occ_id = (uint16_t)(SC3K_CUSTOM_BLD_BASE + slot);
+                b->tiles = 1;
+                snprintf(b->name, sizeof(b->name), "%.*s", (int)(len - 4 > 63 ? 63 : len - 4), filename);
+                snprintf(b->author, sizeof(b->author), "Custom");
+                const uint8_t *data; size_t size;
+                if (bld_find_entry(&b->archive, 0xc3f8d4a9u, 0xe3f87b0fu, 0x63fbe1ccu, &data, &size) && size >= 2) {
+                    if (data[0] >= 1u && data[0] <= 4u) b->tiles = data[0];
+                    size_t name_len = data[1], pos = 2;
+                    if (name_len <= size - pos) {
+                        size_t author_pos = pos + name_len;
+                        if (author_pos < size && data[author_pos] <= size - author_pos - 1) {
+                            size_t author_len = data[author_pos];
+                            if (name_len) { size_t ncopy = name_len < sizeof(b->name) - 1 ? name_len : sizeof(b->name) - 1; memcpy(b->name, data + pos, ncopy); b->name[ncopy] = 0; }
+                            if (author_len) { size_t ncopy = author_len < sizeof(b->author) - 1 ? author_len : sizeof(b->author) - 1; memcpy(b->author, data + author_pos + 1, ncopy); b->author[ncopy] = 0; }
+                        }
+                    }
+                }
+                ++assets->custom_bld_count;
+            }
+            free(path);
+        }
+        free(entries[n]);
+    }
+    free(entries);
+    free(dir);
+}
+
+static void sprite_compute_row_bounds(sc3k_sprite_t *sp)
+{
+    sp->non_empty_y0 = 0;
+    sp->non_empty_y1 = sp->height;
+    uint16_t *min_x = malloc((size_t)sp->height * sizeof(*min_x));
+    uint16_t *max_x = malloc((size_t)sp->height * sizeof(*max_x));
+    if (!min_x || !max_x) {
+        free(min_x);
+        free(max_x);
+        return;
+    }
+    unsigned y0 = sp->height, y1 = 0;
+    for (unsigned y = 0; y < sp->height; ++y) {
+        unsigned lo = sp->width, hi = 0;
+        for (unsigned x = 0; x < sp->width; ++x) {
+            if (sp->rgba[(size_t)y * sp->width + x] >> 24) {
+                if (lo == sp->width) lo = x;
+                hi = x + 1;
+            }
+        }
+        if (hi) {
+            if (y0 == sp->height) y0 = y;
+            y1 = y + 1;
+        } else {
+            lo = 0;
+        }
+        min_x[y] = (uint16_t)lo;
+        max_x[y] = (uint16_t)hi;
+    }
+    if (!y1) y0 = 0;
+    sp->row_min_x = min_x;
+    sp->row_max_x = max_x;
+    sp->non_empty_y0 = (uint16_t)y0;
+    sp->non_empty_y1 = (uint16_t)y1;
+}
+
+static sc3k_sprite_t *decode_bld_blob(const uint8_t *p, size_t size, bool thumbnail)
+{
+    if (size <= 10 || le16(p) != (thumbnail ? 0x07f0u : 0x0ef1u)) return NULL;
+    unsigned w = le16(p + 2), h = le16(p + 4);
+    if (!w || w > 512 || !h || h > 512) return NULL;
+    size_t pixels = (size_t)w * h, raw_len = pixels * (thumbnail ? 2u : 4u), out_len = 0;
+    uint8_t *raw = malloc(raw_len);
+    sc3k_sprite_t *sp = calloc(1, sizeof(*sp));
+    if (!raw || !sp) { free(raw); free(sp); return NULL; }
+    sp->rgba = malloc(pixels * sizeof(*sp->rgba));
+    if (!sp->rgba || !sc3k_refpack_decompress(p + 10, size - 10, raw, raw_len, &out_len) || out_len != raw_len) {
+        free(raw); free(sp->rgba); free(sp); return NULL;
+    }
+    sp->width = (uint16_t)w; sp->height = (uint16_t)h;
+    sp->origin_x = (int16_t)(w / 2); sp->origin_y = (int16_t)(h * 3 / 4);
+    /* 0x07f0 thumbnails are RGB565; 0x0ef1 view sprites are BGRA (q[0]=B,q[1]=G,q[2]=R,q[3]=A). Both pack to A<<24|B<<16|G<<8|R. */
+    for (size_t k = 0; k < pixels; ++k) {
+        if (thumbnail) {
+            uint16_t v = le16(raw + 2 * k);
+            uint32_t r = ((v >> 11) & 31u) * 255u / 31u, g = ((v >> 5) & 63u) * 255u / 63u, b = (v & 31u) * 255u / 31u;
+            sp->rgba[k] = v == 0xf81fu ? 0u : 0xff000000u | (b << 16) | (g << 8) | r;
+        } else {
+            const uint8_t *q = raw + 4 * k;
+            sp->rgba[k] = ((uint32_t)q[3] << 24) | ((uint32_t)q[0] << 16) | ((uint32_t)q[1] << 8) | q[2];
+        }
+    }
+    free(raw);
+    sprite_compute_row_bounds(sp);
+    return sp;
+}
+
+static sc3k_sprite_t *scale_bld(const sc3k_sprite_t *raw, unsigned zoom)
+{
+    unsigned factor = 16u >> zoom;
+    unsigned w = raw->width / factor, h = raw->height / factor;
+    if (!w) w = 1;
+    if (!h) h = 1;
+    sc3k_sprite_t *sp = calloc(1, sizeof(*sp));
+    if (!sp) return NULL;
+    sp->rgba = malloc((size_t)w * h * sizeof(*sp->rgba));
+    if (!sp->rgba) { free(sp); return NULL; }
+    sp->width = (uint16_t)w; sp->height = (uint16_t)h;
+    sp->origin_x = (int16_t)((int)raw->origin_x * (int)w / raw->width);
+    sp->origin_y = (int16_t)((int)raw->origin_y * (int)h / raw->height);
+    for (unsigned y = 0; y < h; ++y)
+        for (unsigned x = 0; x < w; ++x)
+            sp->rgba[(size_t)y * w + x] = raw->rgba[(size_t)(y * raw->height / h) * raw->width + x * raw->width / w];
+    sprite_compute_row_bounds(sp);
+    return sp;
+}
+
+size_t sc3k_assets_custom_bld_count(const sc3k_assets_t *assets)
+{
+    return assets ? assets->custom_bld_count : 0;
+}
+
+bool sc3k_assets_custom_bld_filename(const sc3k_assets_t *assets, uint16_t occ_id, char *out, size_t cap)
+{
+    int idx = find_custom_bld_by_occ(assets, occ_id);
+    if (idx < 0 || !out || !cap) return false;
+    snprintf(out, cap, "%s", assets->custom_blds[idx].filename);
+    return true;
+}
+
+uint16_t sc3k_assets_find_custom_bld_by_filename(const sc3k_assets_t *assets, const char *filename)
+{
+    if (!assets || !filename) return 0;
+    for (size_t i = 0; i < assets->custom_bld_count; ++i)
+        if (!strcasecmp(assets->custom_blds[i].filename, filename)) return assets->custom_blds[i].occ_id;
+    return 0;
+}
+
+bool sc3k_assets_custom_bld_info(const sc3k_assets_t *assets, size_t idx, uint16_t *occ_id,
+                                 char *name_out, size_t name_cap, char *author_out, size_t author_cap)
+{
+    if (!assets || idx >= assets->custom_bld_count) return false;
+    const custom_bld_t *b = &assets->custom_blds[idx];
+    if (occ_id) *occ_id = b->occ_id;
+    if (name_out && name_cap) snprintf(name_out, name_cap, "%s", b->name);
+    if (author_out && author_cap) snprintf(author_out, author_cap, "%s", b->author);
+    return true;
+}
+
+const sc3k_sprite_t *sc3k_assets_custom_bld_thumb(sc3k_assets_t *assets, size_t idx)
+{
+    if (!assets || idx >= assets->custom_bld_count) return NULL;
+    pthread_mutex_lock(&assets->sprite_mu);
+    custom_bld_t *b = &assets->custom_blds[idx];
+    if (!b->thumb_tried) {
+        b->thumb_tried = true;
+        for (size_t n = 0; n < b->archive.entry_count; ++n) {
+            const sc3k_tgi_entry_t *e = &b->archive.entries[n];
+            const uint8_t *p = b->archive.mapping + e->offset;
+            if (e->size > 10 && le16(p) == 0x07f0u) {
+                b->thumb = decode_bld_blob(p, e->size, true);
+                if (b->thumb) break;
+            }
+        }
+    }
+    const sc3k_sprite_t *result = b->thumb;
+    pthread_mutex_unlock(&assets->sprite_mu);
+    return result;
+}
+
+static const sc3k_sprite_t *custom_bld_sprite(sc3k_assets_t *assets, size_t idx, unsigned zoom, unsigned rot)
+{
+    custom_bld_t *b = &assets->custom_blds[idx];
+    const sc3k_sprite_t *cached = atomic_load_explicit(&b->cached[zoom][rot], memory_order_acquire);
+    if (cached) return cached;
+    pthread_mutex_lock(&assets->sprite_mu);
+    if (!b->sprite_tried[rot]) {
+        const uint8_t *data; size_t size;
+        b->sprite_tried[rot] = true;
+        if (bld_find_entry(&b->archive, 0xc3f8d4a9u, 0xe3f87b10u, rot, &data, &size) ||
+            (rot && bld_find_entry(&b->archive, 0xc3f8d4a9u, 0xe3f87b10u, 0, &data, &size))) {
+            errno = 0;
+            b->raw_views[rot] = decode_bld_blob(data, size, false);
+            if (!b->raw_views[rot] && errno == ENOMEM) b->sprite_tried[rot] = false;
+        }
+    }
+    if (zoom < 4 && b->raw_views[rot] && !b->sprites[zoom][rot])
+        b->sprites[zoom][rot] = scale_bld(b->raw_views[rot], zoom);
+    const sc3k_sprite_t *result = zoom == 4 ? b->raw_views[rot] : b->sprites[zoom][rot];
+    if (result) atomic_store_explicit(&b->cached[zoom][rot], result, memory_order_release);
+    pthread_mutex_unlock(&assets->sprite_mu);
+    return result;
+}
+
 sc3k_assets_t *sc3k_assets_open(const char *data_dir)
 {
     if (!data_dir || !*data_dir)
@@ -500,6 +896,12 @@ sc3k_assets_t *sc3k_assets_open(const char *data_dir)
     sc3k_assets_t *assets = calloc(1, sizeof(*assets));
     bool seeded = false;
     if (assets) {
+        for (size_t i = 0; i <= UINT16_MAX; ++i)
+            atomic_init(&assets->occ_direct_cache[i], NULL);
+        for (size_t i = 0; i < SC3K_MAX_CUSTOM_BLDS; ++i)
+            for (unsigned z = 0; z < ZOOMS; ++z)
+                for (unsigned r = 0; r < ROTATIONS; ++r)
+                    atomic_init(&assets->custom_blds[i].cached[z][r], NULL);
         uint64_t keys[2] = {0, 0};
         seeded = fill_random_keys(keys);
         assets->hash_k0 = keys[0];
@@ -515,13 +917,120 @@ sc3k_assets_t *sc3k_assets_open(const char *data_dir)
         sc3k_assets_close(assets);
         return NULL;
     }
+    build_occ_catalog(assets);
+    load_custom_blds(assets, data_dir);
     return assets;
+}
+
+static uint32_t catalog_hash(uint32_t value)
+{
+    value ^= value >> 16;
+    value *= UINT32_C(0x7feb352d);
+    value ^= value >> 15;
+    value *= UINT32_C(0x846ca68b);
+    return value ^ (value >> 16);
+}
+
+static unsigned catalog_density(uint16_t occ)
+{
+    static const struct { uint16_t first, last; } bands[] = {
+        {0x0070, 0x007b}, {0x007c, 0x0083}, {0x0084, 0x008f},
+        {0x0bc0, 0x0eff}, {0x0f00, 0x12ff}, {0x1300, 0x16ff}
+    };
+    for (size_t i = 0; i < sizeof(bands) / sizeof(bands[0]); ++i)
+        if (occ >= bands[i].first && occ <= bands[i].last)
+            return (occ - bands[i].first) * 3u / (bands[i].last - bands[i].first + 1u);
+    unsigned density = (occ - 0x1700u) / 0x0500u;
+    return density > 2 ? 2 : density;
+}
+
+uint16_t sc3k_assets_pick_rci_building(const sc3k_assets_t *assets, uint8_t zone,
+                                       uint8_t density, uint8_t size, uint8_t tileset, uint32_t seed)
+{
+    static const uint16_t defaults[] = {0x0073, 0x007c, 0x0084};
+    unsigned z = zone >= 1 && zone <= 3 ? zone - 1u : 0;
+    unsigned s = size >= 1 && size <= 4 ? size - 1u : 0;
+    if (assets) {
+        unsigned d = density > 2 ? 2 : density;
+        for (;;) {
+            for (unsigned stage = 0; stage < 3; ++stage) {
+                unsigned count = 0;
+                for (unsigned di = 0; di < 3; ++di) {
+                    if (stage < 2 && di != d)
+                        continue;
+                    for (unsigned ti = 0; ti < 3; ++ti) {
+                        if (stage == 0 && tileset != 0 && ti + 1 != tileset)
+                            continue;
+                        count += assets->catalog.rci_count[z][di][s][ti];
+                    }
+                }
+                if (!count)
+                    continue;
+                unsigned index = catalog_hash(seed) % count;
+                for (unsigned di = 0; di < 3; ++di) {
+                    if (stage < 2 && di != d)
+                        continue;
+                    for (unsigned ti = 0; ti < 3; ++ti) {
+                        if (stage == 0 && tileset != 0 && ti + 1 != tileset)
+                            continue;
+                        unsigned n = assets->catalog.rci_count[z][di][s][ti];
+                        if (index < n)
+                            return assets->catalog.rci[z][di][s][ti][index];
+                        index -= n;
+                    }
+                }
+            }
+            if (s == 0)
+                break;
+            --s;
+        }
+    }
+    return defaults[z];
+}
+
+uint16_t sc3k_assets_pick_tree(const sc3k_assets_t *assets, uint8_t biome, uint32_t seed)
+{
+    if (!assets || !assets->catalog.tree_count)
+        return 0x0006;
+    unsigned count = assets->catalog.tree_count;
+    uint32_t hash = catalog_hash(seed);
+    unsigned index = (hash & 1u) ? biome % count : (hash >> 1) % count;
+    return assets->catalog.trees[index];
+}
+
+size_t sc3k_assets_landmark_count(const sc3k_assets_t *assets)
+{
+    return assets ? assets->catalog.landmark_count : 0;
+}
+
+bool sc3k_assets_landmark_info(const sc3k_assets_t *assets, size_t idx, uint16_t *occ_id,
+                               const char **name, uint8_t *tx, uint8_t *tz, int32_t *cost)
+{
+    if (!assets || idx >= assets->catalog.landmark_count)
+        return false;
+    const landmark_t *entry = &assets->catalog.landmarks[idx];
+    if (occ_id) *occ_id = entry->id;
+    if (name) *name = entry->name;
+    if (tx) *tx = entry->tx;
+    if (tz) *tz = entry->tz;
+    if (cost) *cost = entry->cost;
+    return true;
 }
 
 void sc3k_assets_close(sc3k_assets_t *assets)
 {
     if (!assets)
         return;
+    for (size_t i = 0; i < assets->custom_bld_count; ++i) {
+        custom_bld_t *b = &assets->custom_blds[i];
+        sc3k_archive_close(&b->archive);
+        if (b->thumb) { sc3k_sprite_free(b->thumb); free(b->thumb); }
+        for (unsigned r = 0; r < ROTATIONS; ++r) {
+            if (b->raw_views[r]) { sc3k_sprite_free(b->raw_views[r]); free(b->raw_views[r]); }
+            for (unsigned z = 0; z < ZOOMS; ++z)
+                if (b->sprites[z][r]) { sc3k_sprite_free(b->sprites[z][r]); free(b->sprites[z][r]); }
+        }
+    }
     for (size_t i = 0; i < assets->capacity; ++i) {
         sc3k_sprite_t *sprite = atomic_load_explicit(&assets->slots[i].sprite, memory_order_relaxed);
         if (sprite && sprite != &sprite_decode_failed) {
@@ -540,6 +1049,7 @@ void sc3k_assets_close(sc3k_assets_t *assets)
     for (size_t i = 0; i <= UINT16_MAX; ++i) {
         free(assets->occupants[i]);
         free(assets->alias_cache[i]);
+        free(atomic_load_explicit(&assets->occ_direct_cache[i], memory_order_relaxed));
     }
     while (assets->archives) {
         archive_node_t *node = assets->archives;
@@ -559,6 +1069,55 @@ const uint8_t *sc3k_assets_lookup(const sc3k_assets_t *assets, uint32_t type,
     if (size)
         *size = slot && slot->entry ? slot->entry->size : 0;
     return slot ? slot->data : NULL;
+}
+
+static bool copy_printable(const uint8_t *data, size_t size, char *out, size_t cap)
+{
+    size_t n = 0;
+    for (size_t i = 0; i < size && n + 1 < cap; ++i) {
+        uint8_t c = data[i];
+        if (c >= 0x20 && c <= 0x7e) out[n++] = (char)c;
+        else if (c >= 0x80) out[n++] = ' ';
+    }
+    while (n && out[n - 1] == ' ') --n;
+    out[n] = '\0';
+    return n != 0;
+}
+
+static bool copy_len_string(const uint8_t *data, size_t size, char *out, size_t cap)
+{
+    if (!data || size < 4) return false;
+    uint32_t len = le32(data);
+    if (!len || len > size - 4) return false;
+    return copy_printable(data + 4, len, out, cap);
+}
+
+bool sc3k_assets_get_building_name(const sc3k_assets_t *assets, uint16_t occ_id, char *out, size_t cap)
+{
+    if (!assets || !out || !cap) return false;
+    out[0] = '\0';
+    int idx = find_custom_bld_by_occ(assets, occ_id);
+    if (idx >= 0) {
+        snprintf(out, cap, "%s", assets->custom_blds[idx].name);
+        return true;
+    }
+    size_t size = 0;
+    const uint8_t *data = sc3k_assets_lookup(assets, 0xa1096a4fu, 0x2026960bu, occ_id, &size);
+    if (data && copy_len_string(data, size, out, cap)) return true;
+    data = sc3k_assets_lookup(assets, 0x453bbde0u, 0x2026960bu, 400000u + occ_id, &size);
+    return data && copy_len_string(data, size, out, cap);
+}
+
+bool sc3k_assets_get_scenario_string(const sc3k_assets_t *assets, uint32_t type_id, uint32_t instance_id, char *out, size_t cap)
+{
+    if (!assets || !out || !cap) return false;
+    out[0] = '\0';
+    size_t size = 0;
+    const uint8_t *data = sc3k_assets_lookup(assets, type_id, 0x2026960bu, instance_id, &size);
+    if (data && copy_len_string(data, size, out, cap)) return true;
+    if (type_id != 0xe22b51c4u) return false;
+    data = sc3k_assets_lookup(assets, type_id, 0x822b51aau, instance_id, &size);
+    return data && copy_printable(data, size, out, cap);
 }
 
 static const sc3k_sprite_t *get_sprite_tgi_ex(sc3k_assets_t *assets, uint32_t type,
@@ -605,6 +1164,7 @@ static const sc3k_sprite_t *get_sprite_tgi_ex(sc3k_assets_t *assets, uint32_t ty
         sprite->origin_x = (int16_t)le16(origin);
         sprite->origin_y = (int16_t)le16(origin + 2);
     }
+    sprite_compute_row_bounds(sprite);
     atomic_store_explicit(&slot->sprite, sprite, memory_order_release);
     pthread_mutex_unlock(&assets->sprite_mu);
     return sprite;
@@ -663,10 +1223,13 @@ static const sc3k_sprite_t *resolve_sprite_ref(sc3k_assets_t *assets, sprite_ref
         pthread_mutex_unlock(&assets->sprite_mu);
         return NULL;
     }
-    for (size_t y = 0; y < scaled->height; ++y)
-        for (size_t x = 0; x < scaled->width; ++x)
-            scaled->rgba[y * scaled->width + x] =
-                base->rgba[(y / 2) * base->width + x / 2];
+    for (size_t y = 0; y < base->height; ++y) {
+        uint32_t *row = scaled->rgba + 2 * y * scaled->width;
+        for (size_t x = 0; x < base->width; ++x)
+            row[2 * x] = row[2 * x + 1] = base->rgba[y * base->width + x];
+        memcpy(row + scaled->width, row, (size_t)scaled->width * sizeof(*row));
+    }
+    sprite_compute_row_bounds(scaled);
     atomic_store_explicit(&slot->sprite_2x, scaled, memory_order_release);
     pthread_mutex_unlock(&assets->sprite_mu);
     return scaled;
@@ -707,15 +1270,20 @@ static const sc3k_sprite_t *resolve_slot_bin_view(sc3k_assets_t *assets,
     return NULL;
 }
 
-const sc3k_sprite_t *sc3k_assets_get_occupant_sprite(sc3k_assets_t *assets, uint16_t occ,
-                                                     uint8_t zoom, uint8_t rot)
+static const sc3k_sprite_t *resolve_occupant_sprite(sc3k_assets_t *assets, uint16_t occ,
+                                                    uint8_t zoom, uint8_t rot, bool *out_oom)
 {
-    if (!assets)
-        return NULL;
+    int idx = find_custom_bld_by_occ(assets, occ);
+    if (idx >= 0) {
+        const sc3k_sprite_t *sprite = custom_bld_sprite(assets, (size_t)idx, zoom, rot);
+        if (!sprite) *out_oom = true;
+        return sprite;
+    }
     unsigned view = (zoom % ZOOMS) * ROTATIONS + rot % ROTATIONS;
     bool oom = false;
     const sc3k_sprite_t *sprite = assets->occupants[occ]
         ? resolve_sprite_ref(assets, assets->occupants[occ][view], &oom) : NULL;
+    if (oom) *out_oom = true;
     if (sprite || oom || !assets->alias_cache[occ])
         return sprite;
     const sc3k_sprite_t *cached =
@@ -746,8 +1314,10 @@ const sc3k_sprite_t *sc3k_assets_get_occupant_sprite(sc3k_assets_t *assets, uint
                                   memory_order_release);
             return sprite;
         }
-        if (oom)
+        if (oom) {
+            *out_oom = true;
             return NULL;
+        }
         cur = al.id;
     }
     atomic_store_explicit(&assets->alias_cache[occ][view], &sprite_decode_failed,
@@ -755,9 +1325,49 @@ const sc3k_sprite_t *sc3k_assets_get_occupant_sprite(sc3k_assets_t *assets, uint
     return NULL;
 }
 
+const sc3k_sprite_t *sc3k_assets_get_occupant_sprite(sc3k_assets_t *assets, uint16_t occ,
+                                                     uint8_t zoom, uint8_t rot)
+{
+    if (!assets) return NULL;
+    zoom %= ZOOMS;
+    rot %= ROTATIONS;
+    unsigned view = (unsigned)zoom * ROTATIONS + (unsigned)rot;
+    _Atomic(const sc3k_sprite_t *) *table =
+        atomic_load_explicit(&assets->occ_direct_cache[occ], memory_order_acquire);
+    if (table) {
+        const sc3k_sprite_t *cached = atomic_load_explicit(&table[view], memory_order_acquire);
+        if (cached) return cached == &sprite_decode_failed ? NULL : cached;
+    }
+    bool oom = false;
+    const sc3k_sprite_t *result = resolve_occupant_sprite(assets, occ, zoom, rot, &oom);
+    if (!oom) {
+        pthread_mutex_lock(&assets->sprite_mu);
+        table = atomic_load_explicit(&assets->occ_direct_cache[occ], memory_order_relaxed);
+        if (!table) {
+            table = malloc(VIEWS * sizeof(*table));
+            if (table) {
+                for (unsigned i = 0; i < VIEWS; ++i) atomic_init(&table[i], NULL);
+                atomic_store_explicit(&assets->occ_direct_cache[occ], table, memory_order_release);
+            }
+        }
+        if (table)
+            atomic_store_explicit(&table[view], result ? result : &sprite_decode_failed,
+                                  memory_order_release);
+        pthread_mutex_unlock(&assets->sprite_mu);
+    }
+    return result;
+}
+
 void sc3k_assets_get_occupant_footprint(const sc3k_assets_t *assets, uint16_t occ,
                                          uint8_t *tiles_x, uint8_t *tiles_z)
 {
+    int bi = assets ? find_custom_bld_by_occ(assets, occ) : -1;
+    if (bi >= 0) {
+        uint8_t t = assets->custom_blds[bi].tiles ? assets->custom_blds[bi].tiles : 1u;
+        if (tiles_x) *tiles_x = t;
+        if (tiles_z) *tiles_z = t;
+        return;
+    }
     uint8_t size = assets ? assets->footprint[occ] : 0;
     if (tiles_x)
         *tiles_x = size ? size & 15u : 1;
@@ -829,6 +1439,8 @@ static void read_city_info(section_t info, sc3k_city_info_t *out)
     *out = (sc3k_city_info_t){0};
     out->day_of_year = 1;
     out->year = 2000;
+    if (info.size >= 42 && (info.data[40] == 0x10 || info.data[40] == 0x90) && info.data[41] == 0xfb)
+        return;
     if (info.size < 20)
         return;
     out->valid = true;
@@ -1253,10 +1865,18 @@ static unsigned load_sections(sc3k_city_state_t *state, sc3k_world_meta_t *meta,
         }
         pos = end;
     }
+    size_t terrain_hdr_off;
+    if (blocks[0].size >= 8 && le32(blocks[0].data + 4) == 0x40510625u)
+        terrain_hdr_off = 4;
+    else if (blocks[0].size >= 25 && le32(blocks[0].data + 4) == 13u &&
+             memcmp(blocks[0].data + 8, "DirtBag Start", 13) == 0 &&
+             le32(blocks[0].data + 21) == 0x40510625u)
+        terrain_hdr_off = 21;
+    else
+        return 0;
     if (!n)
-        n = terrain_side(blocks[0].size);
-    if (!n || !blocks[0].data || blocks[0].size < 8 + 2 * (n + 1) * (n + 1) ||
-        le32(blocks[0].data + 4) != 0x40510625u)
+        n = terrain_side(blocks[0].size - (terrain_hdr_off - 4));
+    if (!n || blocks[0].size < terrain_hdr_off + 4 + 2 * (n + 1) * (n + 1))
         return 0;
     unsigned zone_index = UINT_MAX;
     pos = next_marker(save, 0);
@@ -1269,7 +1889,7 @@ static unsigned load_sections(sc3k_city_state_t *state, sc3k_world_meta_t *meta,
         pos = end;
     }
     sc3k_sim_init(state, meta, 0x5C300001ULL, SC3K_RULESET_CLASSIC_3000);
-    load_terrain(state, blocks[0].data + 8, n);
+    load_terrain(state, blocks[0].data + terrain_hdr_off + 4, n);
     load_buildings(state, blocks[1], n);
     for (unsigned i = 3; i <= 5; ++i) {
         if (i == zone_index || (blocks[i].size == 24 && i + 1 == zone_index))
@@ -1338,20 +1958,93 @@ static void activate_city(sc3k_city_state_t *state, sc3k_world_meta_t *meta, uns
     meta->active_player_count = 1;
 }
 
-bool sc3k_load_sc3_city_info(const char *path, sc3k_city_state_t *state,
-                             sc3k_world_meta_t *meta, sc3k_city_info_t *info_out)
+static bool load_sc3_city_from_archive(sc3k_archive_t *archive, const char *path,
+                                        sc3k_city_state_t *state, sc3k_world_meta_t *meta,
+                                        sc3k_city_info_t *info_out)
 {
-    if (info_out)
-        *info_out = (sc3k_city_info_t){0};
-    if (!path || !state || !meta)
-        return false;
-    sc3k_archive_t archive;
-    if (!sc3k_archive_open(&archive, path))
-        return false;
-    section_t info = city_entry(&archive, 0x62f42635u);
-    section_t blob = city_entry(&archive, 0x035f62a4u);
+    section_t info = city_entry(archive, 0x62f42635u);
+    section_t blob = city_entry(archive, 0x035f62a4u);
+    section_t tc3l = city_entry(archive, 0x4c334354u);
     sc3k_city_info_t parsed_info = {0};
     read_city_info(info, &parsed_info);
+    if (tc3l.data) {
+        if (tc3l.size < 5) return false;
+        size_t raw_len = le32(tc3l.data), out_len = 0;
+        if (raw_len < 12 || raw_len > SAVE_LIMIT) return false;
+        uint8_t *raw = malloc(raw_len);
+        if (!raw) return false;
+        bool ok = sc3k_refpack_decompress(tc3l.data + 4, tc3l.size - 4, raw, raw_len, &out_len) &&
+                  out_len == raw_len && le32(raw) == 0x4c334354u &&
+                  (le32(raw + 4) == 1 || le32(raw + 4) == 2 || le32(raw + 4) == 3);
+        uint32_t version = ok ? le32(raw + 4) : 0;
+        unsigned side = ok ? le32(raw + 8) : 0;
+        ok = ok && valid_side(side) && raw_len == 12 + 8 * (size_t)side * side + 85 +
+             (version >= 2 ? 16 : 0) + (version >= 3 ? 2 * (size_t)side * side + 10 : 0);
+        if (!ok) { free(raw); return false; }
+        size_t seed_pos = raw_len - (version >= 3 ? 26 : 16);
+        uint64_t saved_seed = version >= 2 ? (uint64_t)le32(raw + seed_pos) |
+            ((uint64_t)le32(raw + seed_pos + 4) << 32) : 0x5C300001ULL;
+        sc3k_sim_init(state, meta, saved_seed, SC3K_RULESET_CLASSIC_3000);
+        size_t pos = 12;
+        for (unsigned z = 0; z < side; ++z) { memcpy(state->terrain_height[z], raw + pos, side); pos += side; }
+        for (unsigned z = 0; z < side; ++z) { memcpy(state->utility_mask[z], raw + pos, side); pos += side; }
+        for (unsigned z = 0; z < side; ++z) { memcpy(state->road_flags[z], raw + pos, side); pos += side; }
+        for (unsigned z = 0; z < side; ++z) for (unsigned x = 0; x < side; ++x) {
+            state->building_id[z][x] = (uint16_t)(raw[pos] | ((uint16_t)raw[pos + 1] << 8)); pos += 2;
+        }
+        for (unsigned z = 0; z < side; ++z) { memcpy(state->zone_type[z], raw + pos, side); pos += side; }
+        for (unsigned z = 0; z < side; ++z) { memcpy(state->wealth_tier[z], raw + pos, side); pos += side; }
+        for (unsigned z = 0; z < side; ++z) { memcpy(state->land_value[z], raw + pos, side); pos += side; }
+        if (version >= 3) for (unsigned z = 0; z < side; ++z) for (unsigned x = 0; x < side; ++x) {
+            state->built_month_stamp[z][x] = (uint16_t)(raw[pos] | ((uint16_t)raw[pos + 1] << 8)); pos += 2;
+        }
+        activate_city(state, meta, side);
+        sc3k_player_economy_t *player = &meta->players[0];
+        player->taxes.res_low = raw[pos++]; player->taxes.res_med = raw[pos++];
+        player->taxes.res_high = raw[pos++]; player->taxes.com_svc_low = raw[pos++];
+        player->taxes.com_svc_high = raw[pos++]; player->taxes.com_off_med = raw[pos++];
+        player->taxes.com_off_high = raw[pos++]; player->taxes.ind_agri = raw[pos++];
+        player->taxes.ind_dirty = raw[pos++]; player->taxes.ind_mfg = raw[pos++];
+        player->taxes.ind_ht = raw[pos++];
+        player->demand_res = (int8_t)raw[pos++]; player->demand_com = (int8_t)raw[pos++];
+        player->demand_ind = (int8_t)raw[pos++]; ++pos;
+        int64_t *fields[] = {&parsed_info.monthly_tax_income, &parsed_info.monthly_dept_expense,
+            &parsed_info.monthly_non_tax_income, &parsed_info.monthly_other_expense,
+            &parsed_info.initial_ytd_cashflow};
+        for (unsigned i = 0; i < 5; ++i) {
+            uint64_t value = (uint64_t)le32(raw + pos) | ((uint64_t)le32(raw + pos + 4) << 32);
+            memcpy(fields[i], &value, sizeof(value)); pos += 8;
+        }
+        memcpy(parsed_info.dept_funding, raw + pos, 6); pos += 6;
+        for (unsigned i = 0; i < 6; ++i) { parsed_info.dept_expense[i] = le32(raw + pos); pos += 4; }
+        if (version >= 2) {
+            uint64_t bits = (uint64_t)le32(raw + pos) | ((uint64_t)le32(raw + pos + 4) << 32);
+            saved_seed = bits; pos += 8;
+            bits = (uint64_t)le32(raw + pos) | ((uint64_t)le32(raw + pos + 4) << 32);
+            int64_t saved_treasury;
+            memcpy(&saved_treasury, &bits, sizeof(saved_treasury));
+            meta->global_seed = saved_seed;
+            player->treasury_simoleons = saved_treasury;
+            pos += 8;
+            if (version >= 3) {
+                meta->current_tick = (uint64_t)le32(raw + pos) | ((uint64_t)le32(raw + pos + 4) << 32);
+                pos += 8;
+                meta->current_month_index = (uint16_t)(raw[pos] | ((uint16_t)raw[pos + 1] << 8));
+            }
+        } else if (parsed_info.valid && info.size >= 24)
+            player->treasury_simoleons = (int32_t)le32(info.data + 20);
+        uint64_t sim_r = 0, sim_c = 0, sim_i = 0;
+        sc3k_calc_zone_census(state, meta, &sim_r, &sim_c, &sim_i);
+        parsed_info.initial_sim_pop = (int64_t)sim_r;
+        sc3k_parsed_budget_t empty_budget = {0};
+        uint16_t start_day = parsed_info.valid ? (uint16_t)(parsed_info.day_of_year - 1u) : 0;
+        if (version == 1)
+            meta->global_seed = compute_city_world_seed(side, info, &empty_budget, sim_r, sim_c, sim_i,
+                                                        0, parsed_info.initial_ytd_cashflow, start_day);
+        if (info_out) *info_out = parsed_info;
+        free(raw);
+        return true;
+    }
     uint16_t start_day_0 = (parsed_info.valid && parsed_info.day_of_year >= 1u &&
                             parsed_info.day_of_year <= 365u)
         ? (uint16_t)(parsed_info.day_of_year - 1u) : 0u;
@@ -1366,7 +2059,6 @@ bool sc3k_load_sc3_city_info(const char *path, sc3k_city_state_t *state,
         if (budget.found) {
             if (budget.loan_exp_mo > (uint64_t)(INT64_MAX / 4) ||
                 budget.loan_exp_ytd > (uint64_t)(INT64_MAX / 4)) {
-                sc3k_archive_close(&archive);
                 return false;
             }
             int64_t non_tax_inc_mo = (int64_t)budget.ord_inc_mo + budget.transit_inc_mo +
@@ -1384,7 +2076,6 @@ bool sc3k_load_sc3_city_info(const char *path, sc3k_city_state_t *state,
                                                budget.r_tax, budget.c_tax, budget.i_tax,
                                                sim_r, sim_c, sim_i,
                                                net_fixed_cost, initial_ytd, start_day_0)) {
-                sc3k_archive_close(&archive);
                 return false;
             }
             if (parsed_info.valid) {
@@ -1399,15 +2090,257 @@ bool sc3k_load_sc3_city_info(const char *path, sc3k_city_state_t *state,
         } else sc3k_sim_reset_classic_budget_c(meta);
         meta->global_seed = compute_city_world_seed(n, info, &budget, sim_r, sim_c, sim_i,
                                                     net_fixed_cost, initial_ytd, start_day_0);
-        if (info.size >= 24)
+        if (parsed_info.valid && info.size >= 24) {
             meta->players[0].treasury_simoleons = (int32_t)le32(info.data + 20);
+        } else if (!parsed_info.valid) {
+            meta->players[0].treasury_simoleons = 20000;
+            const char *slash = strrchr(path, '/');
+            const char *base = slash ? slash + 1 : path;
+            const char *dot = strrchr(base, '.');
+            size_t nlen = (dot && dot > base) ? (size_t)(dot - base) : strlen(base);
+            if (nlen >= sizeof(parsed_info.city_name)) nlen = sizeof(parsed_info.city_name) - 1;
+            memcpy(parsed_info.city_name, base, nlen);
+            parsed_info.city_name[nlen] = '\0';
+            snprintf(parsed_info.mayor_name, sizeof(parsed_info.mayor_name), "Mayor");
+        }
         if (parsed_info.valid)
             parsed_info.initial_sim_pop = (int64_t)sim_r;
         if (info_out)
             *info_out = parsed_info;
     }
-    sc3k_archive_close(&archive);
     return n != 0;
+}
+
+bool sc3k_load_sc3_city_info(const char *path, sc3k_city_state_t *state,
+                             sc3k_world_meta_t *meta, sc3k_city_info_t *info_out)
+{
+    if (info_out)
+        *info_out = (sc3k_city_info_t){0};
+    if (!path || !state || !meta)
+        return false;
+    sc3k_archive_t archive;
+    if (!sc3k_archive_open(&archive, path))
+        return false;
+    bool ok = load_sc3_city_from_archive(&archive, path, state, meta, info_out);
+    sc3k_archive_close(&archive);
+    return ok;
+}
+
+static void init_loaded_milestones(sc3k_sim_ext_t *ext, const sc3k_city_info_t *info,
+                                   const sc3k_city_state_t *state, const sc3k_world_meta_t *meta)
+{
+    static const int64_t thresholds[] = {2000, 10000, 50000, 100000, 500000};
+    int64_t pop = sc3k_display_population(info, state, meta);
+    ext->last_milestone_year = ext->city_start_year + meta->current_month_index / 12u;
+    ext->pop_milestone_tier = 0;
+    while (ext->pop_milestone_tier < sizeof thresholds / sizeof thresholds[0] &&
+           pop >= thresholds[ext->pop_milestone_tier]) ++ext->pop_milestone_tier;
+}
+
+bool sc3k_load_sc3_city_ext(const char *path, sc3k_city_state_t *state,
+                            sc3k_world_meta_t *meta, sc3k_city_info_t *info_out,
+                            sc3k_sim_ext_t *ext_out)
+{
+    if (info_out)
+        *info_out = (sc3k_city_info_t){0};
+    if (!path || !state || !meta) return false;
+    sc3k_archive_t archive;
+    if (!sc3k_archive_open(&archive, path)) return false;
+    sc3k_city_info_t info;
+    if (!load_sc3_city_from_archive(&archive, path, state, meta, &info)) {
+        sc3k_archive_close(&archive); return false;
+    }
+    if (info_out) *info_out = info;
+    if (!ext_out) {
+        sc3k_archive_close(&archive); return true;
+    }
+    sc3k_sim_ext_init(ext_out, (uint32_t)meta->global_seed, info.valid ? info.year : 2000);
+    section_t txes = city_entry(&archive, 0x53455854u);
+    if (!txes.data) {
+        if (info.valid && (info.monthly_dept_expense > 0 || info.dept_expense[0] > 0 ||
+            info.dept_funding[0] > 0 || info.dept_funding[1] > 0 ||
+            info.dept_funding[2] > 0 || info.dept_funding[3] > 0 ||
+            info.dept_funding[4] > 0 || info.dept_funding[5] > 0)) {
+            for (unsigned k = 0; k < 6; ++k)
+                ext_out->dept_funding[k] = info.dept_funding[k] > 120 ? 120 : info.dept_funding[k];
+        }
+        init_loaded_milestones(ext_out, &info, state, meta);
+        sc3k_sim_ext_update_advisors(ext_out, state, meta, info_out ? info_out : &info);
+        sc3k_archive_close(&archive); return true;
+    }
+    if (txes.size < 8 || le32(txes.data) != 0x53455854u) {
+        sc3k_archive_close(&archive); return false;
+    }
+    uint32_t version = le32(txes.data + 4);
+    const size_t v5_base_size = 181 + SC3K_MAX_DISASTERS * 25 + 63 + SC3K_HISTORY_MONTHS * 40 + 427;
+    if (!((version == 1 && txes.size == 178) || (version == 2 && txes.size == 179) ||
+          (version == 3 && txes.size == 181 + SC3K_MAX_DISASTERS * 25) ||
+          (version == 4 && txes.size == v5_base_size - 427) ||
+          (version == 5 && txes.size >= v5_base_size) ||
+          (version == 6 && txes.size >= v5_base_size + 2) ||
+          (version == 7 && txes.size >= v5_base_size + 4))) {
+        sc3k_archive_close(&archive); return false;
+    }
+    ext_out->business_deals_mask = version >= 6 ? (txes.data[v5_base_size] & 31u) : 0;
+    if ((version == 5 && txes.size > v5_base_size) || version >= 6) {
+        size_t pos = v5_base_size + (version >= 6 ? 1u : 0u);
+        unsigned count = txes.data[pos++];
+        if (count > SC3K_MAX_CUSTOM_BLDS) { sc3k_archive_close(&archive); return false; }
+        for (unsigned i = 0; i < count; ++i) {
+            if (txes.size - pos < 3) { sc3k_archive_close(&archive); return false; }
+            uint16_t occ = le16(txes.data + pos); pos += 2;
+            if (occ < SC3K_CUSTOM_BLD_BASE || occ >= SC3K_CUSTOM_BLD_BASE + SC3K_CUSTOM_BLD_RANGE) {
+                sc3k_archive_close(&archive); return false;
+            }
+            for (unsigned j = 0; j < i; ++j) if (ext_out->custom_bld_refs[j].occ_id == occ) {
+                sc3k_archive_close(&archive); return false;
+            }
+            unsigned len = txes.data[pos++];
+            if (!len || len >= 48 || len > txes.size - pos || memchr(txes.data + pos, 0, len)) {
+                sc3k_archive_close(&archive); return false;
+            }
+            ext_out->custom_bld_refs[i].occ_id = occ;
+            memcpy(ext_out->custom_bld_refs[i].filename, txes.data + pos, len);
+            ext_out->custom_bld_refs[i].filename[len] = '\0'; pos += len;
+        }
+        if (version == 7) {
+            if (pos >= txes.size) { sc3k_archive_close(&archive); return false; }
+            unsigned historical = txes.data[pos++];
+            if (historical > SC3K_MAX_HISTORICAL || txes.size - pos < (size_t)historical * 4u) { sc3k_archive_close(&archive); return false; }
+            for (unsigned i = 0; i < historical; ++i) {
+                uint16_t x = le16(txes.data + pos), y = le16(txes.data + pos + 2); pos += 4;
+                if (x >= meta->active_map_size || y >= meta->active_map_size) continue;
+                unsigned j = ext_out->historical_count++;
+                ext_out->historical_x[j] = x; ext_out->historical_y[j] = y;
+            }
+            if (pos >= txes.size) { sc3k_archive_close(&archive); return false; }
+            unsigned signs = txes.data[pos++];
+            if (signs > SC3K_MAX_SIGNPOSTS) { sc3k_archive_close(&archive); return false; }
+            for (unsigned i = 0; i < signs; ++i) {
+                if (txes.size - pos < 5u) { sc3k_archive_close(&archive); return false; }
+                uint16_t x = le16(txes.data + pos), y = le16(txes.data + pos + 2); pos += 4;
+                unsigned len = txes.data[pos++];
+                if (len > 31 || len > txes.size - pos || memchr(txes.data + pos, 0, len)) { sc3k_archive_close(&archive); return false; }
+                if (x < meta->active_map_size && y < meta->active_map_size) {
+                    sc3k_signpost_t *sign = &ext_out->signposts[i];
+                    sign->x = x; sign->y = y; sign->active = true;
+                    memcpy(sign->text, txes.data + pos, len); sign->text[len] = '\0';
+                }
+                pos += len;
+            }
+        }
+        if (pos != txes.size) { sc3k_archive_close(&archive); return false; }
+        ext_out->custom_bld_ref_count = (uint8_t)count;
+    }
+    const uint8_t *p = txes.data + 8;
+    ext_out->rng_state = le32(p); p += 4;
+    ext_out->tick_count = le32(p); p += 4;
+    ext_out->last_month = le16(p); p += 2;
+    ext_out->auto_disasters = *p++ != 0;
+    ext_out->ordinances_mask = le32(p); p += 4;
+    memcpy(ext_out->dept_funding, p, 6); p += 6;
+    for (unsigned k = 0; k < 6u; ++k)
+        if (ext_out->dept_funding[k] > 120u) ext_out->dept_funding[k] = 120u;
+    ext_out->rewards_unlocked_mask = le32(p); p += 4;
+    ext_out->city_start_year = le32(p); p += 4;
+    ext_out->eq = *p++; ext_out->le = *p++; ext_out->aura = (int8_t)*p++;
+    for (unsigned i = 0; i < 4; ++i) {
+        sc3k_loan_t *loan = &ext_out->loans[i];
+        loan->active = *p++ != 0;
+        loan->principal = (int32_t)le32(p); p += 4;
+        loan->remaining = (int32_t)le32(p); p += 4;
+        loan->monthly_payment = (int32_t)le32(p); p += 4;
+        loan->months_left = le16(p); p += 2;
+    }
+    for (unsigned i = 0; i < 3; ++i) {
+        sc3k_neighbor_deal_t *deal = &ext_out->deals[i];
+        deal->resource = *p++; deal->mode = *p++;
+        deal->monthly_cost = (int32_t)le32(p); p += 4;
+        deal->capacity = (int32_t)le32(p); p += 4;
+    }
+    for (unsigned i = 0; i < 8; ++i) {
+        sc3k_dispatch_marker_t *dispatch = &ext_out->dispatches[i];
+        dispatch->kind = *p++; dispatch->x = le16(p); p += 2;
+        dispatch->y = le16(p); p += 2; dispatch->active = *p++ != 0;
+    }
+    ext_out->last_month_done = version >= 2 ? (*p++ != 0) : (ext_out->tick_count > 0);
+    if (version >= 3) {
+        ext_out->quake_shake_ticks = le16(p); p += 2;
+        for (unsigned i = 0; i < SC3K_MAX_DISASTERS; ++i) {
+            sc3k_disaster_node_t *d = &ext_out->disasters[i];
+            d->kind = *p++; d->x = le16(p); p += 2; d->y = le16(p); p += 2;
+            uint32_t bits;
+            _Static_assert(sizeof(bits) == sizeof(d->fx), "float must be 32 bits");
+            bits = le32(p); p += 4; memcpy(&d->fx, &bits, sizeof(bits));
+            bits = le32(p); p += 4; memcpy(&d->fy, &bits, sizeof(bits));
+            bits = le32(p); p += 4; memcpy(&d->vx, &bits, sizeof(bits));
+            bits = le32(p); p += 4; memcpy(&d->vy, &bits, sizeof(bits));
+            d->ttl = le16(p); p += 2; d->intensity = *p++; d->active = *p++ != 0;
+            if (!d->active || d->kind < 1 || d->kind > SC3K_DISASTER_LOCUSTS ||
+                d->x >= meta->active_map_size || d->y >= meta->active_map_size ||
+                !isfinite(d->fx) || !isfinite(d->fy) || !isfinite(d->vx) || !isfinite(d->vy) ||
+                d->fx < 0.0f || d->fx >= (float)meta->active_map_size ||
+                d->fy < 0.0f || d->fy >= (float)meta->active_map_size ||
+                fabsf(d->vx) > 16.0f || fabsf(d->vy) > 16.0f)
+                *d = (sc3k_disaster_node_t){0};
+        }
+    }
+    if (version >= 4) {
+        ext_out->power_capacity = le32(p); p += 4;
+        ext_out->power_demand = le32(p); p += 4;
+        ext_out->power_aging_plants = *p++; ext_out->power_brownout = *p++ != 0;
+        ext_out->water_capacity = le32(p); p += 4;
+        ext_out->water_demand = le32(p); p += 4;
+        ext_out->salt_pumps = *p++; ext_out->fresh_pumps = *p++;
+        ext_out->garbage_tons = le32(p); p += 4;
+        ext_out->landfill_cap = le32(p); p += 4;
+        ext_out->incinerator_cap = le32(p); p += 4;
+        ext_out->garbage_overflow = *p++ != 0;
+        ext_out->seaport_count = *p++; ext_out->airport_count = *p++;
+        ext_out->last_ord_net = (int64_t)((uint64_t)le32(p) | (uint64_t)le32(p + 4) << 32); p += 8;
+        ext_out->last_loan_cost = (int64_t)((uint64_t)le32(p) | (uint64_t)le32(p + 4) << 32); p += 8;
+        ext_out->last_deal_net = (int64_t)((uint64_t)le32(p) | (uint64_t)le32(p + 4) << 32); p += 8;
+        ext_out->history_count = le16(p); p += 2;
+        ext_out->history_head = le16(p); p += 2;
+        if (ext_out->history_count > SC3K_HISTORY_MONTHS) ext_out->history_count = SC3K_HISTORY_MONTHS;
+        if (ext_out->history_head >= SC3K_HISTORY_MONTHS) ext_out->history_head = SC3K_HISTORY_MONTHS - 1;
+        for (unsigned i = 0; i < SC3K_HISTORY_MONTHS; ++i) {
+            sc3k_history_point_t *h = &ext_out->history[i];
+            h->pop = (int64_t)((uint64_t)le32(p) | (uint64_t)le32(p + 4) << 32); p += 8;
+            h->treasury = (int64_t)((uint64_t)le32(p) | (uint64_t)le32(p + 4) << 32); p += 8;
+            h->cashflow = (int64_t)((uint64_t)le32(p) | (uint64_t)le32(p + 4) << 32); p += 8;
+            h->demand_r = (int8_t)*p++; h->demand_c = (int8_t)*p++; h->demand_i = (int8_t)*p++;
+            h->pollution = *p++; h->crime = *p++; h->land_value = *p++; h->traffic = *p++;
+            h->power_pct = *p++; h->water_pct = *p++; h->eq = *p++; h->le = *p++;
+            h->aura = (int8_t)*p++; h->garbage_tons = le32(p); p += 4;
+        }
+    }
+    if (version >= 5) {
+        sc3k_scenario_goal_t *s = &ext_out->scenario;
+        s->active = *p++ != 0; s->status = *p++; if (s->status > 2) s->status = 2;
+        memcpy(s->title, p, 48); p += 48; s->title[47] = 0;
+        memcpy(s->objective, p, 96); p += 96; s->objective[95] = 0;
+        s->start_month = le16(p); p += 2; s->time_limit_months = le16(p); p += 2;
+        s->target_pop = (int64_t)((uint64_t)le32(p) | (uint64_t)le32(p + 4) << 32); p += 8;
+        s->target_treasury = (int64_t)((uint64_t)le32(p) | (uint64_t)le32(p + 4) << 32); p += 8;
+        s->max_avg_pollution = *p++; s->max_avg_crime = *p++; s->require_no_fires = *p++ != 0;
+        sc3k_petition_t *q = &ext_out->petition;
+        q->active = *p++ != 0; q->kind = *p++; if (q->kind > 4) q->kind = 4;
+        memcpy(q->petitioner, p, 32); p += 32; q->petitioner[31] = 0;
+        memcpy(q->title, p, 48); p += 48; q->title[47] = 0;
+        memcpy(q->message, p, 112); p += 112; q->message[111] = 0;
+        memcpy(q->approve_label, p, 24); p += 24; q->approve_label[23] = 0;
+        memcpy(q->deny_label, p, 24); p += 24; q->deny_label[23] = 0;
+        q->aura_approve = (int32_t)le32(p); p += 4; q->aura_deny = (int32_t)le32(p); p += 4;
+        q->cost_approve = (int32_t)le32(p); p += 4;
+        ext_out->tutorial_active = *p++ != 0; ext_out->tutorial_mask = *p++;
+        ext_out->last_petition_month = le16(p);
+    }
+    ext_out->txes_loaded = true;
+    init_loaded_milestones(ext_out, &info, state, meta);
+    sc3k_sim_ext_update_advisors(ext_out, state, meta, info_out ? info_out : &info);
+    sc3k_archive_close(&archive);
+    return true;
 }
 
 bool sc3k_load_sc3_city_meta(const char *path, sc3k_city_state_t *state,

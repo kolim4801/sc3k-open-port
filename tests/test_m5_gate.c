@@ -259,6 +259,123 @@ static void test_splitscreen_and_remote_cursors(void)
 static sc3k_city_state_t net_states[3][2];
 static sc3k_world_meta_t net_metas[3];
 
+typedef struct {
+    sc3k_sim_ext_t ext;
+    unsigned applied;
+    bool synced;
+} test_ext_ctx_t;
+
+static bool test_ext_callback(void *user, const sc3k_net_sim_ext_act_t *act,
+                              sc3k_city_state_t *city, sc3k_world_meta_t *meta)
+{
+    test_ext_ctx_t *ctx = user;
+    bool ok = sc3k_sim_ext_apply_net_act(&ctx->ext, city, meta, NULL, NULL, act);
+    if (ok) ++ctx->applied;
+    return ok;
+}
+
+static size_t test_ext_encode(void *user, uint8_t *out, size_t cap)
+{
+    test_ext_ctx_t *ctx = user;
+    return sc3k_sim_ext_encode_snapshot(&ctx->ext, out, cap);
+}
+
+static bool test_ext_decode(void *user, const uint8_t *data, size_t len)
+{
+    test_ext_ctx_t *ctx = user;
+    bool first = !ctx->synced;
+    ctx->synced = sc3k_sim_ext_decode_snapshot(&ctx->ext, data, len, net_metas[0].active_map_size);
+    if (first && ctx->synced) CHECK(net_metas[1].current_tick == 0);
+    return ctx->synced;
+}
+
+static void test_sim_ext_lockstep(void)
+{
+    test_ext_ctx_t host_ctx = {0}, client_ctx = {0};
+    sc3k_sim_ext_t *host_ext = &host_ctx.ext, *client_ext = &client_ctx.ext;
+    sc3k_sim_ext_init(host_ext, 123, 2000);
+    sc3k_sim_ext_init(client_ext, 123, 2000);
+    host_ext->petition = (sc3k_petition_t){.active = true, .kind = 0, .aura_approve = 7};
+    host_ext->scenario.active = true;
+    snprintf(host_ext->scenario.title, sizeof host_ext->scenario.title, "Test Goal");
+    host_ext->scenario.target_pop = 50000;
+    host_ext->tutorial_active = true; host_ext->tutorial_mask = 0x05u;
+    host_ext->disasters[40] = (sc3k_disaster_node_t){.active = true, .kind = 2, .x = 12, .y = 14,
+        .fx = 12.0f, .fy = 14.0f, .ttl = 50, .intensity = 2};
+    host_ext->ordinances_mask = 2;
+    host_ext->loans[0] = (sc3k_loan_t){.active = true, .principal = 5000, .remaining = 5000, .monthly_payment = 100, .months_left = 50};
+    sc3k_city_state_t *cur[] = {&net_states[0][0], &net_states[1][0]};
+    sc3k_city_state_t *alt[] = {&net_states[0][1], &net_states[1][1]};
+    sc3k_sim_init(cur[0], &net_metas[0], 0xCAFE5555ULL, SC3K_RULESET_HYBRID_SC3500);
+    memset(&net_metas[1], 0, sizeof net_metas[1]);
+    sc3k_net_ctx_t *host = sc3k_net_create_host(0, 2, 1);
+    CHECK(host != NULL);
+    if (!host) return;
+    sc3k_net_configure_host(host, 1, false);
+    sc3k_net_set_sim_ext_sync_callbacks(host, test_ext_encode, test_ext_decode, &host_ctx);
+    sc3k_player_attach_req_t req = {.joining_player_slot = 1, .target_neighbor_slot = 0,
+        .attach_direction = SC3K_ATTACH_EAST, .initial_span_chunks = 1};
+    sc3k_net_ctx_t *client = sc3k_net_create_client("127.0.0.1", sc3k_net_bound_port(host), &req, 1);
+    CHECK(client != NULL);
+    if (!client) { sc3k_net_destroy(host); return; }
+    sc3k_net_set_sim_ext_callback(host, test_ext_callback, &host_ctx);
+    sc3k_net_set_sim_ext_callback(client, test_ext_callback, &client_ctx);
+    sc3k_net_set_sim_ext_sync_callbacks(client, test_ext_encode, test_ext_decode, &client_ctx);
+    const sc3k_net_sim_ext_act_t acts[] = {
+        {.op = SC3K_EXT_ACT_ORDINANCE, .arg0 = 0},
+        {.op = SC3K_EXT_ACT_DEPT_FUNDING, .arg0 = 0, .value = 110},
+        {.op = SC3K_EXT_ACT_TAKE_LOAN, .value = 10000},
+        {.op = SC3K_EXT_ACT_DISASTER, .arg0 = 1, .x = 10, .y = 10},
+        {.op = SC3K_EXT_ACT_PETITION, .arg0 = 1}
+    };
+    bool queued = false;
+    sc3k_net_stats_t stats[2] = {0};
+    for (int i = 0; i < 3000; ++i) {
+        bool advanced = sc3k_net_step_buffers(host, &cur[0], &alt[0], &net_metas[0]);
+        advanced |= sc3k_net_step_buffers(client, &cur[1], &alt[1], &net_metas[1]);
+        sc3k_net_get_stats(host, &stats[0]);
+        sc3k_net_get_stats(client, &stats[1]);
+        if (!queued && stats[1].connected && client_ctx.synced) {
+            CHECK(client_ext->scenario.active && strcmp(client_ext->scenario.title, "Test Goal") == 0 &&
+                  client_ext->scenario.target_pop == 50000);
+            CHECK(client_ext->tutorial_active && client_ext->tutorial_mask == 0x05u);
+            CHECK(client_ext->disasters[40].active && client_ext->disasters[40].kind == 2 &&
+                  client_ext->disasters[40].x == 12 && client_ext->disasters[40].y == 14);
+            CHECK(client_ext->ordinances_mask == 2);
+            CHECK(client_ext->loans[0].active && client_ext->loans[0].principal == 5000);
+            CHECK(client_ext->petition.active && client_ext->petition.aura_approve == 7);
+            CHECK(sc3k_net_queue_sim_ext(client, &(sc3k_net_sim_ext_act_t){.op = SC3K_EXT_ACT_ORDINANCE, .arg0 = 2}));
+            for (size_t j = 0; j < sizeof(acts) / sizeof(acts[0]); ++j)
+                CHECK(sc3k_net_queue_sim_ext(host, &acts[j]));
+            queued = true;
+        }
+        if (host_ctx.applied == 5 && client_ctx.applied == 5 && sc3k_net_rejected_count(client) > 0) break;
+        if (!advanced) nanosleep(&(struct timespec){.tv_nsec = 100000}, NULL);
+    }
+    CHECK(queued && host_ctx.applied == 5 && client_ctx.applied == 5);
+    CHECK(sc3k_net_rejected_count(client) > 0);
+    CHECK(stats[0].desync_count == 0 && stats[1].desync_count == 0);
+    CHECK(host_ext->ordinances_mask == 3 && host_ext->ordinances_mask == client_ext->ordinances_mask);
+    CHECK(host_ext->dept_funding[0] == 110 && client_ext->dept_funding[0] == 110);
+    unsigned host_loans = 0, client_loans = 0, host_disasters = 0, client_disasters = 0;
+    for (int i = 0; i < SC3K_MAX_LOANS; ++i) {
+        host_loans += host_ext->loans[i].active;
+        client_loans += client_ext->loans[i].active;
+        CHECK(host_ext->loans[i].active == client_ext->loans[i].active);
+        CHECK(host_ext->loans[i].principal == client_ext->loans[i].principal);
+    }
+    for (int i = 0; i < SC3K_MAX_DISASTERS; ++i) {
+        host_disasters += host_ext->disasters[i].active;
+        client_disasters += client_ext->disasters[i].active;
+    }
+    CHECK(host_loans == 2 && client_loans == host_loans);
+    CHECK(host_disasters == 2 && client_disasters == host_disasters);
+    CHECK(!host_ext->petition.active && !client_ext->petition.active);
+    CHECK(host_ext->aura == 7 && client_ext->aura == host_ext->aura);
+    sc3k_net_destroy(client);
+    sc3k_net_destroy(host);
+}
+
 static void test_loopback_udp_lockstep(void)
 {
     sc3k_sim_init(&net_states[0][0], &net_metas[0], 0xCAFE5555ULL, SC3K_RULESET_HYBRID_SC3500);
@@ -500,6 +617,7 @@ int main(void)
     test_sovereignty_100pct();
     test_physical_trade_and_breakers();
     test_splitscreen_and_remote_cursors();
+    test_sim_ext_lockstep();
     test_loopback_udp_lockstep();
     test_round1_net_and_trade_regressions();
     adafinal();

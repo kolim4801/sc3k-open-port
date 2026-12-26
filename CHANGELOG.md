@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.0.0
+
+- **60-Round Stable Release:** 20 SC3KU parity rounds, 20 smoothness rounds, and 20 zero-compromise performance rounds.
+- **Classic 3000 Unlimited Parity:** Lossless `TC3L v3` + `TXES v7` saves and strict retail-compatible `.sc3` export; all 13 retail `.SNR` scenarios, including 3 interactive tutorials, opening disasters and briefing; citizen petitions (`V`); all 9 SC3KU disasters, including Whirlpool, Space Junk and Plague of Locusts; 22 ordinances, 12 rewards, 5 Business Deals, Historical building lock, city signposts (`Shift+S`), decade/population milestones, `Ctrl+Alt+Shift+C`/`F9` cheat console, full Landscape/Utilities/Civic drawers, clickable rolling news ticker, `F12` photo album, `F4` auto-bulldoze, custom `.bld` buildings, 4-frame advisor portraits, 19-track `.xa` jukebox, density/disaster ambient audio, query SFX, and MP `sim_ext` lockstep (`NET_MAGIC` v3, `EXTS` v6).
+- **Smoothness:** Damped camera inertia/glide, zoom-to-cursor, minimap drag scrubbing, `F6` edge-pan, smooth shake decay, audio voice stealing and smoothstep crossfade, dialog wheel scroll/hover/keyboard navigation/resize clamping, multi-tile valid/invalid footprint preview, drag tile-count badge, HUD tooltips, smooth continuous Day/Dusk/Night cycle, `F7` 2-slot autosave ring, 100ms frame-delta clamp, trackpad zoom debounce, `Ctrl+Z` undo, and Save dialog native vs retail-compat toggle.
+- **Zero-Compromise Performance:** Lock-free O(1) occupant sprite cache, per-row opaque sprite bounds, SSE2/ARM NEON masked `draw_slice()` blitter, per-view terrain vertex height cache, SIMD triangle/UI fills and time-of-day tint, division-free exact `mix_rgb`/`blend`, diagonal isometric frustum pre-clip, 64-bit word terrain hashing and SWAR water scans, active-voice audio fast path, and SSE2 bit-exact chunk diffusion. `BENCH M1 TOTAL`: `213.4 -> 358.3 FPS` (+68%); `zoom=4`: `181.2 -> 524.0 FPS` (2.9x); `BENCH M6 SPLIT_V`: `405.7 -> 635.8 FPS` (+57%). Frozen ABI, `0` hot-path allocations, zero-SDL3 dedicated server, and exact golden determinism `SHA256=47d03d2d3f0687fee95065127f621a3fd2b9b97f7d2e14c9ecec8407dd412b08`.
+
 ## v0.2.4
 
 Five rounds of bug-hunt hardening (`69ec198`, `44a08ac`, `d91f420`).

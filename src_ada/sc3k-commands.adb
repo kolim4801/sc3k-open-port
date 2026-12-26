@@ -173,7 +173,14 @@ package body SC3K.Commands is
                         if (Payload and 4) /= 0 then Charge := Charge + 5; end if;
                         if (Payload and 8) /= 0 then Charge := Charge + 40; end if;
                         if (Payload and 16#20#) /= 0 then Charge := Charge + 20; end if;
-                     when others => Charge := Building_Cost (Payload);
+                     when others =>
+                        case Payload is
+                           when 16#0022# => Charge := 50;
+                           when 16#0036# => Charge := 60;
+                           when 16#0024# => Charge := 80;
+                           when 16#2BF0# => Charge := 100;
+                           when others => Charge := Building_Cost (Payload);
+                        end case;
                   end case;
                end if;
             when 7 =>
@@ -196,10 +203,11 @@ package body SC3K.Commands is
          if Ghost and then Cmd.Cmd_Kind in 1 .. 4 then
             case Cmd.Cmd_Kind is
                when 1 =>
-                  if Road /= 0 then State.Ghost_Blueprint (TY, TX) := SC3K.Blueprints.Encode_Ghost_Road (Road);
+                  if Cmd.Tool_Subtype in 105 .. 108 then State.Ghost_Blueprint (TY, TX) := SC3K.Blueprints.Encode_Ghost_Building (Line_Building);
+                  elsif Road /= 0 then State.Ghost_Blueprint (TY, TX) := SC3K.Blueprints.Encode_Ghost_Road (Road);
                   elsif Cmd.Tool_Subtype = 102 then State.Ghost_Blueprint (TY, TX) := SC3K.Blueprints.Encode_Ghost_Building (Line_Building);
                   else State.Ghost_Blueprint (TY, TX) := SC3K.Blueprints.Encode_Ghost_Util
-                    ((if Cmd.Tool_Subtype = 101 then 16#20# elsif Cmd.Tool_Subtype = 103 then 4 else 8)); end if;
+                    ((if Cmd.Tool_Subtype = 101 or else Cmd.Tool_Subtype = 106 then 16#20# elsif Cmd.Tool_Subtype = 103 then 4 else 8)); end if;
                when 2 | 3 => State.Ghost_Blueprint (TY, TX) := SC3K.Blueprints.Encode_Ghost_Zone (Z);
                when others => State.Ghost_Blueprint (TY, TX) := SC3K.Blueprints.Encode_Ghost_Building (Cmd.Tool_Subtype);
             end case;
@@ -226,7 +234,7 @@ package body SC3K.Commands is
                            State.Built_Month_Stamp (NY, NX) := Meta.Current_Month_Index; Dirty (NX, NY);
                         end;
                      end if;
-                  elsif Cmd.Tool_Subtype = 101 then State.Utility_Mask (TY, TX) := Util or 16#20#; State.Building_ID (TY, TX) := Line_Building;
+                  elsif Cmd.Tool_Subtype = 101 or else Cmd.Tool_Subtype = 106 then State.Utility_Mask (TY, TX) := Util or 16#20#; State.Building_ID (TY, TX) := Line_Building;
                   elsif Cmd.Tool_Subtype = 102 then State.Building_ID (TY, TX) := Line_Building;
                   elsif Cmd.Tool_Subtype = 103 then State.Utility_Mask (TY, TX) := Util or 4;
                   else State.Utility_Mask (TY, TX) := Util or 8; end if;
@@ -247,7 +255,15 @@ package body SC3K.Commands is
                         State.Building_ID (TY, TX) := (if (Payload and 4) /= 0 then 16#3ACB# elsif (Payload and 2) /= 0 then 16#2BC4# else 16#001D#);
                      when 2 => State.Utility_Mask (TY, TX) := Util or Byte_Val (Payload and 16#2D#);
                      when others => State.Building_ID (TY, TX) := Payload;
-                        SC3K.Civic.Register_Station (TX, TY, Cmd.Player_Slot, Payload);
+                        if Payload = 16#0022# or else Payload = 16#0024# then
+                           State.Road_Flags (TY, TX) := 1;
+                        elsif Payload = 16#2BF0# then
+                           State.Road_Flags (TY, TX) := 5;
+                        elsif Payload = 16#0036# then
+                           State.Utility_Mask (TY, TX) := Util or 16#20#;
+                        else
+                           SC3K.Civic.Register_Station (TX, TY, Cmd.Player_Slot, Payload);
+                        end if;
                   end case;
                   State.Ghost_Blueprint (TY, TX) := 0;
                when 7 => State.Zone_Type (TY, TX) := 0; State.Road_Flags (TY, TX) := 0;
@@ -357,6 +373,10 @@ package body SC3K.Commands is
             when 102 => Line_Building := 16#000E#; Line_Cost := 5;
             when 103 => Line_Cost := 5;
             when 104 => Line_Cost := 40;
+            when 105 => Road := 1; Line_Building := 16#0022#; Line_Cost := 50;
+            when 106 => Line_Building := 16#0036#; Line_Cost := 60;
+            when 107 => Road := 1; Line_Building := 16#0024#; Line_Cost := 80;
+            when 108 => Road := 5; Line_Building := 16#2BF0#; Line_Cost := 100;
             when others => return -1;
          end case;
          if (Cmd.Modifiers and Mod_Snap) /= 0 then

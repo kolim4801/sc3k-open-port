@@ -13,15 +13,17 @@
 #include <stdio.h>
 #include <time.h>
 
-#define NET_MAGIC UINT32_C(0x53433336) /* v2: TURN_COMMIT carries per-action sender bytes. */
+#define NET_MAGIC UINT32_C(0x53433337) /* v3: chunked EXT_SYNC + EXT_SYNC_ACK + ACT_SIM_EXT + JOIN_ACK ext_sync cap. */
 enum { NET_HEADER_SIZE = 20, JOIN_REQ_SIZE = 12, CURSOR_SIZE = 12,
        JOIN_ACK_SIZE = 20 + 4 * SC3K_MAX_PLAYERS, ACTION_CAP = 64,
        LOCAL_QUEUE_CAP = 2 * ACTION_CAP, HISTORY_CAP = 128,
        COMMIT_CAP = SC3K_MAX_PLAYERS * ACTION_CAP + SC3K_MAX_PLAYERS - 1,
        TURN_PREFIX_SIZE = 19, UDP_PACKET_CAP = 1200, UDP_RECV_CAP = 65507,
-       PAYLOAD_CAP = UDP_PACKET_CAP - NET_HEADER_SIZE, RETRY_NS = 10000000 };
-enum { JOIN_REQ = 1, JOIN_ACK, TURN_INPUT, TURN_COMMIT, CURSOR };
-enum { ACT_ATTACH = 1, ACT_CMD, ACT_TRADE, ACT_PURCHASE, ACT_TRANSIT };
+       PAYLOAD_CAP = UDP_PACKET_CAP - NET_HEADER_SIZE, RETRY_NS = 10000000,
+       EXT_SYNC_MAX_BYTES = 10500, EXT_SYNC_CHUNK_HDR = 8,
+       EXT_SYNC_CHUNK_BYTES = 1000, EXT_SYNC_MAX_CHUNKS = 11 };
+enum { JOIN_REQ = 1, JOIN_ACK, TURN_INPUT, TURN_COMMIT, CURSOR, EXT_SYNC, EXT_SYNC_ACK };
+enum { ACT_ATTACH = 1, ACT_CMD, ACT_TRADE, ACT_PURCHASE, ACT_TRANSIT, ACT_SIM_EXT };
 
 typedef struct {
     uint8_t msg_type, player_slot;
@@ -33,7 +35,7 @@ typedef struct {
 typedef struct {
     uint64_t global_seed, current_tick;
     uint8_t ruleset, assigned_slot;
-    bool accepted, loaded_city;
+    bool accepted, loaded_city, has_ext_sync;
     uint32_t mayor_colors[SC3K_MAX_PLAYERS];
 } join_ack_t;
 
@@ -45,6 +47,7 @@ typedef struct {
         sc3k_trade_contract_t trade;
         struct { uint8_t player_slot, cy, cx; } purchase;
         struct { uint8_t line_id; sc3k_transit_line_t line; } transit;
+        sc3k_net_sim_ext_act_t sim_ext;
     };
 } net_action_t;
 
@@ -55,6 +58,10 @@ typedef struct {
     bool attach_pending;
     uint64_t input_wait_ns;
     uint64_t last_acked_tick;
+    bool ext_sync_acked, ext_sync_cached;
+    uint64_t ext_sync_tick, last_ext_sync_ns;
+    uint16_t ext_sync_len;
+    uint8_t ext_sync_buf[EXT_SYNC_MAX_BYTES];
 } net_peer_t;
 
 typedef struct {
@@ -79,12 +86,28 @@ typedef struct {
 } turn_commit_t;
 
 struct sc3k_net_ctx {
+    sc3k_net_sim_ext_encode_cb_t sim_ext_encode_cb;
+    sc3k_net_sim_ext_decode_cb_t sim_ext_decode_cb;
+    void *sim_ext_sync_user;
+    sc3k_net_sim_ext_cb_t sim_ext_cb;
+    void *sim_ext_user;
     int fd;
     uint16_t bound_port;
     bool is_host;
     bool protocol_mismatch;
     bool mismatch_warned;
     bool transport_failed;
+    bool ext_sync_valid;
+    bool ext_sync_ready_to_decode;
+    bool ext_start_set;
+    uint64_t ext_start_tick;
+    bool ext_baseline_valid;
+    uint16_t ext_baseline_len;
+    uint8_t ext_baseline_buf[EXT_SYNC_MAX_BYTES];
+    uint64_t ext_sync_tick, ext_sync_inflight_tick;
+    uint16_t ext_sync_total_len;
+    uint16_t ext_sync_chunk_mask;
+    uint8_t ext_sync_buf[EXT_SYNC_MAX_BYTES];
     uint8_t max_players, wait_peers;
     bool loaded_city;
     uint32_t hash_interval, next_seq;
@@ -94,7 +117,7 @@ struct sc3k_net_ctx {
     struct sockaddr_in reclaim_addr[SC3K_MAX_PLAYERS];
     uint64_t reclaim_tick[SC3K_MAX_PLAYERS];
     sc3k_player_attach_req_t client_attach_req;
-    bool client_initialized, ack_loaded_city;
+    bool client_initialized, ack_loaded_city, ack_has_ext_sync;
     uint8_t ack_ruleset;
     uint64_t ack_seed, ack_tick, last_join_ns, last_input_ns;
     net_action_t local_actions[LOCAL_QUEUE_CAP];
@@ -213,7 +236,7 @@ static void put_join_ack(uint8_t *p, const join_ack_t *ack)
     p[16] = ack->ruleset;
     p[17] = ack->assigned_slot;
     p[18] = ack->accepted;
-    p[19] = ack->loaded_city;
+    p[19] = (uint8_t)((ack->loaded_city ? 1u : 0u) | (ack->has_ext_sync ? 2u : 0u));
     for (size_t i = 0; i < SC3K_MAX_PLAYERS; ++i)
         put_u32(p + 20 + 4 * i, ack->mayor_colors[i]);
 }
@@ -221,7 +244,8 @@ static void put_join_ack(uint8_t *p, const join_ack_t *ack)
 static void get_join_ack(const uint8_t *p, join_ack_t *ack)
 {
     *ack = (join_ack_t){ .global_seed = get_u64(p), .current_tick = get_u64(p + 8),
-        .ruleset = p[16], .assigned_slot = p[17], .accepted = p[18] != 0, .loaded_city = p[19] != 0 };
+        .ruleset = p[16], .assigned_slot = p[17], .accepted = p[18] != 0,
+        .loaded_city = (p[19] & 1u) != 0, .has_ext_sync = (p[19] & 2u) != 0 };
     for (size_t i = 0; i < SC3K_MAX_PLAYERS; ++i)
         ack->mayor_colors[i] = get_u32(p + 20 + 4 * i);
 }
@@ -252,6 +276,7 @@ static size_t action_payload_size(uint8_t kind, uint8_t stops)
     case ACT_TRADE:    return 20;
     case ACT_PURCHASE: return 3;
     case ACT_TRANSIT:  return stops <= SC3K_MAX_LINE_STOPS ? 9 + 4 * (size_t)stops : 0;
+    case ACT_SIM_EXT:  return 16;
     default:           return 0;
     }
 }
@@ -289,6 +314,11 @@ static bool action_equal(const net_action_t *a, const net_action_t *b)
     case ACT_PURCHASE:
         return a->purchase.player_slot == b->purchase.player_slot &&
             a->purchase.cy == b->purchase.cy && a->purchase.cx == b->purchase.cx;
+    case ACT_SIM_EXT:
+        return a->sim_ext.op == b->sim_ext.op && a->sim_ext.arg0 == b->sim_ext.arg0 &&
+            a->sim_ext.arg1 == b->sim_ext.arg1 && a->sim_ext.pad == b->sim_ext.pad &&
+            a->sim_ext.x == b->sim_ext.x && a->sim_ext.y == b->sim_ext.y &&
+            a->sim_ext.value == b->sim_ext.value && a->sim_ext.extra == b->sim_ext.extra;
     case ACT_TRANSIT: {
         const sc3k_transit_line_t *x = &a->transit.line, *y = &b->transit.line;
         if (a->transit.line_id != b->transit.line_id || x->stop_count != y->stop_count ||
@@ -348,6 +378,16 @@ static size_t put_action(uint8_t *p, size_t cap, const net_action_t *a)
         p[1] = a->purchase.cy;
         p[2] = a->purchase.cx;
         break;
+    case ACT_SIM_EXT:
+        p[0] = a->sim_ext.op;
+        p[1] = a->sim_ext.arg0;
+        p[2] = a->sim_ext.arg1;
+        p[3] = a->sim_ext.pad;
+        put_u16(p + 4, a->sim_ext.x);
+        put_u16(p + 6, a->sim_ext.y);
+        put_i32(p + 8, a->sim_ext.value);
+        put_u32(p + 12, a->sim_ext.extra);
+        break;
     case ACT_TRANSIT: {
         const sc3k_transit_line_t *l = &a->transit.line;
         p[0] = a->transit.line_id;
@@ -391,6 +431,10 @@ static size_t get_action(const uint8_t *p, size_t len, net_action_t *a)
         a->purchase.player_slot = p[0];
         a->purchase.cy = p[1];
         a->purchase.cx = p[2];
+        break;
+    case ACT_SIM_EXT:
+        a->sim_ext = (sc3k_net_sim_ext_act_t){ p[0], p[1], p[2], p[3],
+            get_u16(p + 4), get_u16(p + 6), get_i32(p + 8), get_u32(p + 12) };
         break;
     case ACT_TRANSIT: {
         sc3k_transit_line_t *l = &a->transit.line;
@@ -577,6 +621,23 @@ static bool queue_action(sc3k_net_ctx_t *net, const net_action_t *action)
     return true;
 }
 
+void sc3k_net_set_sim_ext_callback(sc3k_net_ctx_t *net, sc3k_net_sim_ext_cb_t cb, void *user)
+{
+    if (net) {
+        net->sim_ext_cb = cb;
+        net->sim_ext_user = user;
+    }
+}
+
+void sc3k_net_set_sim_ext_sync_callbacks(sc3k_net_ctx_t *net, sc3k_net_sim_ext_encode_cb_t encode_cb,
+                                          sc3k_net_sim_ext_decode_cb_t decode_cb, void *user)
+{
+    if (net) { net->sim_ext_encode_cb = encode_cb; net->sim_ext_decode_cb = decode_cb; net->sim_ext_sync_user = user; }
+}
+
+bool sc3k_net_queue_sim_ext(sc3k_net_ctx_t *net, const sc3k_net_sim_ext_act_t *act)
+{ return act && queue_action(net, &(net_action_t){ .kind = ACT_SIM_EXT, .sim_ext = *act }); }
+
 bool sc3k_net_queue_command(sc3k_net_ctx_t *net, const sc3k_tool_command_t *cmd)
 { return cmd && queue_action(net, &(net_action_t){ .kind = ACT_CMD, .cmd = *cmd }); }
 
@@ -644,10 +705,16 @@ uint64_t sc3k_net_queued_seq(const sc3k_net_ctx_t *net)
 uint64_t sc3k_net_committed_seq(const sc3k_net_ctx_t *net)
 { return net ? net->committed_seq : 0; }
 
+uint64_t sc3k_net_ext_sync_tick(const sc3k_net_ctx_t *net, bool *valid_out)
+{
+    if (valid_out) *valid_out = net && net->ext_sync_valid;
+    return net && net->ext_sync_valid ? net->ext_sync_tick : 0;
+}
+
 uint64_t sc3k_net_rejected_count(const sc3k_net_ctx_t *net)
 { return net ? net->rejected_count : 0; }
 
-static bool apply_action(sc3k_city_state_t *state, sc3k_world_meta_t *meta,
+static bool apply_action(sc3k_net_ctx_t *net, sc3k_city_state_t *state, sc3k_world_meta_t *meta,
                          const net_action_t *a)
 {
     switch (a->kind) {
@@ -661,6 +728,8 @@ static bool apply_action(sc3k_city_state_t *state, sc3k_world_meta_t *meta,
         return sc3k_cadastral_purchase(state, meta, a->purchase.player_slot, a->purchase.cy, a->purchase.cx);
     case ACT_TRANSIT:
         return sc3k_transit_upsert_line(meta, a->transit.line_id, &a->transit.line);
+    case ACT_SIM_EXT:
+        return net->sim_ext_cb ? net->sim_ext_cb(net->sim_ext_user, &a->sim_ext, state, meta) : false;
     }
     return false;
 }
@@ -714,16 +783,70 @@ static bool get_turn(const uint8_t *p, size_t len, net_action_t *actions,
     return true;
 }
 
+static void capture_ext_baseline(sc3k_net_ctx_t *net, const sc3k_world_meta_t *meta)
+{
+    net->ext_start_tick = meta->current_tick;
+    net->ext_start_set = true;
+    if (net->sim_ext_encode_cb) {
+        size_t len = net->sim_ext_encode_cb(net->sim_ext_sync_user, net->ext_baseline_buf,
+                                            sizeof net->ext_baseline_buf);
+        net->ext_baseline_valid = len > 0 && len <= EXT_SYNC_MAX_BYTES;
+        if (net->ext_baseline_valid)
+            net->ext_baseline_len = (uint16_t)len;
+    }
+}
+
+static void send_ext_sync_chunks(sc3k_net_ctx_t *net, net_peer_t *peer,
+                                 const sc3k_world_meta_t *meta, uint64_t now)
+{
+    if (!net->ext_start_set)
+        capture_ext_baseline(net, meta);
+    if (!peer->ext_sync_cached && net->ext_baseline_valid) {
+        memcpy(peer->ext_sync_buf, net->ext_baseline_buf, net->ext_baseline_len);
+        peer->ext_sync_len = net->ext_baseline_len;
+        peer->ext_sync_tick = net->ext_start_tick;
+        peer->ext_sync_cached = true;
+    }
+    if (!peer->ext_sync_cached)
+        return;
+    for (unsigned offset = 0; offset < peer->ext_sync_len; offset += EXT_SYNC_CHUNK_BYTES) {
+        unsigned len = peer->ext_sync_len - offset;
+        if (len > EXT_SYNC_CHUNK_BYTES) len = EXT_SYNC_CHUNK_BYTES;
+        uint8_t payload[EXT_SYNC_CHUNK_HDR + EXT_SYNC_CHUNK_BYTES];
+        put_u16(payload, peer->ext_sync_len);
+        put_u16(payload + 2, (uint16_t)offset);
+        put_u16(payload + 4, (uint16_t)len);
+        put_u16(payload + 6, 0);
+        memcpy(payload + EXT_SYNC_CHUNK_HDR, peer->ext_sync_buf + offset, len);
+        send_packet(net, &peer->addr, EXT_SYNC, 0, peer->ext_sync_tick, payload,
+                    (uint16_t)(EXT_SYNC_CHUNK_HDR + len));
+    }
+    peer->last_ext_sync_ns = now;
+}
+
+static void retry_ext_sync(sc3k_net_ctx_t *net, const sc3k_world_meta_t *meta, uint64_t now)
+{
+    if (!net->is_host || !net->sim_ext_encode_cb) return;
+    for (uint8_t slot = 1; slot < net->max_players; ++slot) {
+        net_peer_t *peer = &net->peers[slot];
+        if (peer->active && !peer->ext_sync_acked &&
+            (!peer->ext_sync_cached || now - peer->last_ext_sync_ns >= RETRY_NS))
+            send_ext_sync_chunks(net, peer, meta, now);
+    }
+}
+
 static void send_join_ack(sc3k_net_ctx_t *net, const sc3k_world_meta_t *meta,
                           struct sockaddr_in *addr, uint8_t slot)
 {
     join_ack_t ack = { .global_seed = meta->global_seed, .current_tick = meta->current_tick,
         .ruleset = meta->ruleset, .assigned_slot = slot, .accepted = slot != UINT8_MAX,
-        .loaded_city = net->loaded_city };
+        .loaded_city = net->loaded_city, .has_ext_sync = net->sim_ext_encode_cb != NULL };
     memcpy(ack.mayor_colors, net->mayor_colors, sizeof ack.mayor_colors);
     uint8_t reply[JOIN_ACK_SIZE];
     put_join_ack(reply, &ack);
     send_packet(net, addr, JOIN_ACK, 0, meta->current_tick, reply, sizeof reply);
+    if (slot > 0 && slot < net->max_players && net->peers[slot].active && net->sim_ext_encode_cb)
+        send_ext_sync_chunks(net, &net->peers[slot], meta, sc3k_monotonic_ns());
 }
 
 static void recv_join_req(sc3k_net_ctx_t *net, const sc3k_world_meta_t *meta,
@@ -765,9 +888,11 @@ static void recv_join_req(sc3k_net_ctx_t *net, const sc3k_world_meta_t *meta,
         }
         return;
     }
-    /* No state snapshot transfer exists; reject joins once required commit_ring history is unavailable. */
     if (slot == UINT8_MAX || net->stats.ticks_committed >= HISTORY_CAP ||
-        (!net->loaded_city && meta->current_tick >= HISTORY_CAP)) {
+        (!net->loaded_city && meta->current_tick >= HISTORY_CAP) ||
+        (net->sim_ext_encode_cb && net->ext_start_set &&
+        (meta->current_tick < net->ext_start_tick ||
+         meta->current_tick - net->ext_start_tick > HISTORY_CAP))) {
         send_join_ack(net, meta, from, UINT8_MAX);
         return;
     }
@@ -795,6 +920,7 @@ static void recv_join_ack(sc3k_net_ctx_t *net, const uint8_t *payload)
     net->ack_tick = ack.current_tick;
     net->ack_ruleset = ack.ruleset;
     net->ack_loaded_city = ack.loaded_city;
+    net->ack_has_ext_sync = ack.has_ext_sync;
     memcpy(net->mayor_colors, ack.mayor_colors, sizeof net->mayor_colors);
 }
 
@@ -861,6 +987,8 @@ static bool action_allowed_for_peer(const sc3k_world_meta_t *meta,
     switch (a->kind) {
     case ACT_ATTACH:
         return false;
+    case ACT_SIM_EXT:
+        return sender_slot == 0;
     case ACT_CMD:
         return a->cmd.player_slot == sender_slot;
     case ACT_PURCHASE:
@@ -894,6 +1022,7 @@ static bool action_allowed_for_peer(const sc3k_world_meta_t *meta,
 static void recv_turn_input(sc3k_net_ctx_t *net, const sc3k_world_meta_t *meta,
                             net_header_t h, const uint8_t *payload)
 {
+    retry_ext_sync(net, meta, sc3k_monotonic_ns());
     turn_hash_t hash;
     turn_input_t input = { .valid = true, .tick = h.tick };
     if (!get_turn(payload, h.payload_len, input.actions, NULL, ACTION_CAP, &input.count, &hash))
@@ -1012,6 +1141,9 @@ static void recv_all(sc3k_net_ctx_t *net, const sc3k_world_meta_t *meta)
                 continue;
             if (h.msg_type == TURN_INPUT)
                 recv_turn_input(net, meta, h, payload);
+            else if (h.msg_type == EXT_SYNC_ACK && h.payload_len == 0 &&
+                     net->peers[slot].ext_sync_cached && h.tick == net->peers[slot].ext_sync_tick)
+                net->peers[slot].ext_sync_acked = true;
         } else {
             if (!same_endpoint(&net->peers[0].addr, &from))
                 continue;
@@ -1019,6 +1151,45 @@ static void recv_all(sc3k_net_ctx_t *net, const sc3k_world_meta_t *meta)
                 recv_join_ack(net, payload);
             else if (h.msg_type == TURN_COMMIT && slot == 0)
                 recv_turn_commit(net, meta, h, payload);
+            else if (h.msg_type == EXT_SYNC && slot == 0 && net->sim_ext_decode_cb) {
+                if (net->ext_sync_valid) {
+                    if (h.tick == net->ext_sync_tick)
+                        send_packet(net, &net->peers[0].addr, EXT_SYNC_ACK, net->stats.assigned_slot, h.tick, NULL, 0);
+                    continue;
+                }
+                if (h.tick != meta->current_tick) continue;
+                if (h.payload_len < EXT_SYNC_CHUNK_HDR) continue;
+                unsigned total = get_u16(payload), offset = get_u16(payload + 2);
+                unsigned chunk_len = get_u16(payload + 4);
+                unsigned idx = offset / EXT_SYNC_CHUNK_BYTES;
+                if (total == 0 || total > EXT_SYNC_MAX_BYTES || offset % EXT_SYNC_CHUNK_BYTES != 0 ||
+                    chunk_len == 0 || offset + chunk_len > total ||
+                    chunk_len + EXT_SYNC_CHUNK_HDR != h.payload_len || idx >= EXT_SYNC_MAX_CHUNKS ||
+                    chunk_len != (total - offset < EXT_SYNC_CHUNK_BYTES ? total - offset : EXT_SYNC_CHUNK_BYTES))
+                    continue;
+                if (net->ext_sync_total_len && h.tick < net->ext_sync_inflight_tick) continue;
+                if (!net->ext_sync_total_len || h.tick > net->ext_sync_inflight_tick) {
+                    net->ext_sync_inflight_tick = h.tick;
+                    net->ext_sync_total_len = (uint16_t)total;
+                    net->ext_sync_chunk_mask = 0;
+                    net->ext_sync_ready_to_decode = false;
+                }
+                if (total != net->ext_sync_total_len) continue;
+                memcpy(net->ext_sync_buf + offset, payload + EXT_SYNC_CHUNK_HDR, chunk_len);
+                net->ext_sync_chunk_mask |= (uint16_t)(1u << idx);
+                unsigned expected = (total + EXT_SYNC_CHUNK_BYTES - 1) / EXT_SYNC_CHUNK_BYTES;
+                uint16_t mask = (uint16_t)((1u << expected) - 1u);
+                if ((net->ext_sync_chunk_mask & mask) == mask) {
+                    net->ext_sync_ready_to_decode = true;
+                    if (net->client_initialized && meta->active_map_size > 0 &&
+                        net->sim_ext_decode_cb(net->sim_ext_sync_user, net->ext_sync_buf, total)) {
+                        net->ext_sync_ready_to_decode = false;
+                        net->ext_sync_valid = true;
+                        net->ext_sync_tick = net->ext_sync_inflight_tick;
+                        send_packet(net, &net->peers[0].addr, EXT_SYNC_ACK, net->stats.assigned_slot, net->ext_sync_tick, NULL, 0);
+                    }
+                }
+            }
         }
         if (h.msg_type == CURSOR && slot < net->max_players && h.payload_len == CURSOR_SIZE)
             recv_cursor(net, slot, h.seq, payload);
@@ -1050,7 +1221,7 @@ static void step_commit(sc3k_net_ctx_t *net, sc3k_city_state_t **cur_state,
     uint8_t local_slot = net->is_host ? 0 : net->stats.assigned_slot;
     for (size_t i = 0; i < commit->count; ++i) {
         const net_action_t *action = &commit->actions[i];
-        bool applied = apply_action(*cur_state, meta, action);
+        bool applied = apply_action(net, *cur_state, meta, action);
         if (!applied && commit->senders[i] == local_slot && action->kind != ACT_ATTACH)
             ++net->rejected_count;
         if (!net->is_host || commit->senders[i] != 0 || action->kind != ACT_ATTACH)
@@ -1089,6 +1260,8 @@ static void step_commit(sc3k_net_ctx_t *net, sc3k_city_state_t **cur_state,
 static bool step_host(sc3k_net_ctx_t *net, sc3k_city_state_t **cur_state,
                       sc3k_city_state_t **alt_state, sc3k_world_meta_t *meta)
 {
+    if (!net->ext_start_set)
+        capture_ext_baseline(net, meta);
     uint64_t tick = meta->current_tick;
     uint64_t now = sc3k_monotonic_ns();
     unsigned pending_attach = 0;
@@ -1209,6 +1382,16 @@ static bool step_client(sc3k_net_ctx_t *net, sc3k_city_state_t **cur_state,
         net->client_initialized = true;
     }
 
+    if (net->ext_sync_ready_to_decode && net->sim_ext_decode_cb && meta->active_map_size > 0 &&
+        net->sim_ext_decode_cb(net->sim_ext_sync_user, net->ext_sync_buf, net->ext_sync_total_len)) {
+        net->ext_sync_ready_to_decode = false;
+        net->ext_sync_valid = true;
+        net->ext_sync_tick = net->ext_sync_inflight_tick;
+        send_packet(net, &net->peers[0].addr, EXT_SYNC_ACK, net->stats.assigned_slot, net->ext_sync_tick, NULL, 0);
+    }
+
+    if (net->sim_ext_decode_cb && net->ack_has_ext_sync && !net->ext_sync_valid)
+        return false;
     uint64_t tick = meta->current_tick;
     turn_commit_t *commit = &net->commit_ring[tick % HISTORY_CAP];
     if (commit->valid && commit->tick == tick) {
@@ -1323,6 +1506,7 @@ void sc3k_net_poll(sc3k_net_ctx_t *net, const sc3k_world_meta_t *meta)
     if (!net || !meta)
         return;
     recv_all(net, meta);
+    retry_ext_sync(net, meta, sc3k_monotonic_ns());
 }
 
 bool sc3k_net_step_buffers(sc3k_net_ctx_t *net, sc3k_city_state_t **cur_state,
@@ -1331,6 +1515,7 @@ bool sc3k_net_step_buffers(sc3k_net_ctx_t *net, sc3k_city_state_t **cur_state,
     if (!net || !cur_state || !*cur_state || !alt_state || !*alt_state || !meta)
         return false;
     recv_all(net, meta);
+    retry_ext_sync(net, meta, sc3k_monotonic_ns());
     return net->is_host ? step_host(net, cur_state, alt_state, meta)
                         : step_client(net, cur_state, alt_state, meta);
 }

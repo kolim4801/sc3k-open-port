@@ -1,5 +1,6 @@
 #include "sc3k_internal.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -71,6 +72,11 @@ sc3k_xa_stream_t *sc3k_xa_stream_open_file(const char *path, bool loop)
 void sc3k_xa_stream_close(sc3k_xa_stream_t *s)
 {
     if (s) { free(s->owned); free(s); }
+}
+
+bool sc3k_xa_stream_at_end(const sc3k_xa_stream_t *s)
+{
+    return !s || (!s->loop && s->position >= s->total_frames);
 }
 
 void sc3k_xa_stream_info(const sc3k_xa_stream_t *s, uint32_t *rate, uint16_t *channels, size_t *frames)
@@ -173,6 +179,109 @@ bool sc3k_xa_decode_all(const uint8_t *src, size_t len, int16_t **pcm, size_t *f
     return true;
 }
 
+bool sc3k_wav_decode_all(const uint8_t *src, size_t len, int16_t **pcm,
+                         size_t *frames, uint32_t *rate, uint16_t *channels)
+{
+    if (pcm) *pcm = NULL;
+    if (frames) *frames = 0;
+    if (rate) *rate = 0;
+    if (channels) *channels = 0;
+    if (!pcm || !frames || !rate || !channels || !src || len < 12 ||
+        memcmp(src, "RIFF", 4) || memcmp(src + 8, "WAVE", 4)) return false;
+    uint32_t riff_size = le32(src + 4);
+    if (riff_size < 4 || (uint64_t)riff_size + 8 > len) return false;
+    size_t end = (size_t)riff_size + 8, pos = 12, data_len = 0;
+    const uint8_t *data = NULL, *fmt = NULL;
+    size_t fmt_len = 0;
+    while (pos < end) {
+        if (end - pos < 8) return false;
+        size_t chunk_len = le32(src + pos + 4);
+        const uint8_t *chunk = src + pos + 8;
+        pos += 8;
+        if (chunk_len > end - pos) return false;
+        if (!memcmp(chunk - 8, "fmt ", 4) && !fmt) { fmt = chunk; fmt_len = chunk_len; }
+        if (!memcmp(chunk - 8, "data", 4) && !data) { data = chunk; data_len = chunk_len; }
+        pos += chunk_len;
+        if (chunk_len & 1) {
+            if (pos == end) return false;
+            ++pos;
+        }
+    }
+    if (!fmt || fmt_len < 16 || !data || le16(fmt) != 1) return false;
+    uint16_t ch = le16(fmt + 2), bits = le16(fmt + 14);
+    uint32_t hz = le32(fmt + 4);
+    if ((ch != 1 && ch != 2) || (bits != 8 && bits != 16) ||
+        hz < 1000 || hz > 192000) return false;
+    size_t stride = ch * (bits / 8u);
+    if (data_len % stride) return false;
+    size_t count = data_len / (bits / 8u);
+    if (count > SIZE_MAX / sizeof(int16_t)) return false;
+    int16_t *out = malloc(count ? count * sizeof(*out) : sizeof(*out));
+    if (!out) return false;
+    for (size_t i = 0; i < count; ++i) {
+        if (bits == 8) out[i] = (int16_t)(((int)data[i] - 128) * 256);
+        else {
+            uint16_t v = le16(data + i * 2);
+            out[i] = (int16_t)(v < 32768 ? (int32_t)v : (int32_t)v - 65536);
+        }
+    }
+    *pcm = out; *frames = data_len / stride; *rate = hz; *channels = ch;
+    return true;
+}
+
+bool sc3k_audio_decode_file_22k(const char *path, int16_t **pcm, size_t *frames, uint16_t *channels)
+{
+    if (pcm) *pcm = NULL;
+    if (frames) *frames = 0;
+    if (channels) *channels = 0;
+    if (!path || !pcm || !frames || !channels) return false;
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return false; }
+    long n = ftell(f);
+    if (n < 0 || n > (16L << 20) || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return false; }
+    size_t len = (size_t)n;
+    uint8_t *data = malloc(len ? len : 1);
+    if (!data) { fclose(f); return false; }
+    bool ok = fread(data, 1, len, f) == len;
+    if (fclose(f) != 0) ok = false;
+    int16_t *decoded = NULL;
+    size_t count = 0;
+    uint32_t hz = 0;
+    uint16_t ch = 0;
+    if (ok && len >= 4 && !memcmp(data, "RIFF", 4))
+        ok = sc3k_wav_decode_all(data, len, &decoded, &count, &hz, &ch);
+    else if (ok && len >= 4 && (!memcmp(data, "XA\0\0", 4) ||
+             !memcmp(data, "XAI\0", 4) || !memcmp(data, "XAJ\0", 4)))
+        ok = sc3k_xa_decode_all(data, len, &decoded, &count, &hz, &ch);
+    else ok = false;
+    free(data);
+    if (!ok) { free(decoded); return false; }
+    if (hz != 22050 && count) {
+        if (count > (SIZE_MAX - hz + 1) / 22050) { free(decoded); return false; }
+        size_t out_count = (count * 22050 + hz - 1) / hz;
+        const size_t max_decoded_bytes = 16u * 1024u * 1024u;
+        if (out_count > max_decoded_bytes / (sizeof(*decoded) * ch)) { free(decoded); return false; }
+        int16_t *out = malloc(out_count * ch * sizeof(*out));
+        if (!out) { free(decoded); return false; }
+        size_t index = 0;
+        uint32_t frac = 0;
+        for (size_t i = 0; i < out_count; ++i) {
+            size_t next = index + 1 < count ? index + 1 : index;
+            for (size_t c = 0; c < ch; ++c) {
+                int32_t a = decoded[index * ch + c], b = decoded[next * ch + c];
+                out[i * ch + c] = (int16_t)(a + (b - a) * (int64_t)frac / 22050);
+            }
+            frac += hz;
+            index += frac / 22050;
+            frac %= 22050;
+        }
+        free(decoded); decoded = out; count = out_count;
+    }
+    *pcm = decoded; *frames = count; *channels = ch;
+    return true;
+}
+
 static float unit(float x)
 {
     if (!(x >= 0.0f)) return 0.0f;
@@ -186,7 +295,32 @@ void sc3k_audio_mixer_init(sc3k_audio_mixer_t *mix)
 
 void sc3k_audio_mixer_set_music(sc3k_audio_mixer_t *mix, sc3k_xa_stream_t *music, float gain)
 {
-    if (mix) { mix->music = music; mix->music_gain = unit(gain); }
+    if (mix) { mix->music = music; mix->music_gain = unit(gain); mix->prev_music = NULL; mix->fade_pos = mix->fade_len = 0; }
+}
+
+void sc3k_audio_mixer_crossfade_music(sc3k_audio_mixer_t *mix, sc3k_xa_stream_t *music, float gain, size_t fade_frames)
+{
+    if (!mix) return;
+    if (mix->music && mix->music != music && fade_frames) {
+        mix->prev_music = mix->music; mix->fade_pos = 0; mix->fade_len = fade_frames;
+    } else { mix->prev_music = NULL; mix->fade_pos = mix->fade_len = 0; }
+    mix->music = music; mix->music_gain = unit(gain);
+}
+
+void sc3k_audio_mixer_set_ambient(sc3k_audio_mixer_t *mix, unsigned slot, sc3k_xa_stream_t *stream, float gain)
+{
+    if (!mix || slot >= 2) return;
+    mix->amb_stream[slot] = stream; mix->amb_gain[slot] = unit(gain);
+}
+
+static float soft_clip(float x)
+{
+    float magnitude = fabsf(x);
+    if (magnitude <= 24576.0f) return x;
+    float excess = magnitude - 24576.0f;
+    float out = 24576.0f + excess / (1.0f + excess / 8191.0f);
+    if (out > 32767.0f) out = 32767.0f;
+    return x < 0.0f ? -out : out;
 }
 
 bool sc3k_audio_mixer_play_sfx(sc3k_audio_mixer_t *mix, const int16_t *pcm, size_t frames, uint16_t channels, float gain, float pan)
@@ -196,16 +330,18 @@ bool sc3k_audio_mixer_play_sfx(sc3k_audio_mixer_t *mix, const int16_t *pcm, size
     gain = unit(gain);
     if (!(pan >= -1.0f)) pan = -1.0f;
     if (pan > 1.0f) pan = 1.0f;
-    for (size_t i = 0; i < SC3K_MIXER_MAX_VOICES; ++i) {
-        sc3k_audio_voice_t *v = &mix->voices[i];
-        if (!v->pcm) {
-            v->pcm = pcm; v->frames = frames; v->position = 0; v->channels = channels;
-            v->left_gain = gain * (pan <= 0.0f ? 1.0f : 1.0f - pan);
-            v->right_gain = gain * (pan >= 0.0f ? 1.0f : 1.0f + pan);
-            return true;
-        }
+    size_t i = 0;
+    while (i < SC3K_MIXER_MAX_VOICES && mix->voices[i].pcm) ++i;
+    if (i == SC3K_MIXER_MAX_VOICES) {
+        i = 0;
+        for (size_t j = 1; j < SC3K_MIXER_MAX_VOICES; ++j)
+            if (mix->voices[j].position > mix->voices[i].position) i = j;
     }
-    return false;
+    sc3k_audio_voice_t *v = &mix->voices[i];
+    v->pcm = pcm; v->frames = frames; v->position = 0; v->channels = channels;
+    v->left_gain = gain * (pan <= 0.0f ? 1.0f : 1.0f - pan);
+    v->right_gain = gain * (pan >= 0.0f ? 1.0f : 1.0f + pan);
+    return true;
 }
 
 void sc3k_audio_mixer_render(sc3k_audio_mixer_t *mix, int16_t *out, size_t frames)
@@ -213,22 +349,44 @@ void sc3k_audio_mixer_render(sc3k_audio_mixer_t *mix, int16_t *out, size_t frame
     if (!out || frames > SIZE_MAX / (2 * sizeof(*out))) return;
     while (frames) {
         size_t count = frames > 512 ? 512 : frames;
-        int16_t music[512 * 2] = {0};
+        int16_t music[512 * 2] = {0}, previous[512 * 2];
+        bool has_fade = mix && mix->prev_music && mix->fade_len != 0;
+        size_t active_voices[SC3K_MIXER_MAX_VOICES], active_count = 0;
+        if (mix) for (size_t j = 0; j < SC3K_MIXER_MAX_VOICES; ++j)
+            if (mix->voices[j].pcm) active_voices[active_count++] = j;
+        int16_t ambient[2][512 * 2] = {{0}};
         if (mix && mix->music) sc3k_xa_stream_read_stereo(mix->music, music, count);
+        if (has_fade) {
+            memset(previous, 0, count * 2 * sizeof(*previous));
+            sc3k_xa_stream_read_stereo(mix->prev_music, previous, count);
+        }
+        if (mix) for (size_t j = 0; j < 2; ++j)
+            if (mix->amb_stream[j]) sc3k_xa_stream_read_stereo(mix->amb_stream[j], ambient[j], count);
         for (size_t i = 0; i < count; ++i) {
             float l = mix ? music[i * 2] * mix->music_gain : 0.0f;
             float r = mix ? music[i * 2 + 1] * mix->music_gain : 0.0f;
-            if (mix) for (size_t j = 0; j < SC3K_MIXER_MAX_VOICES; ++j) {
-                sc3k_audio_voice_t *v = &mix->voices[j];
+            if (mix && mix->prev_music && mix->fade_len) {
+                float t = (float)mix->fade_pos / (float)mix->fade_len;
+                float s = t * t * (3.0f - 2.0f * t);
+                l = (previous[i * 2] * (1.0f - s) + music[i * 2] * s) * mix->music_gain;
+                r = (previous[i * 2 + 1] * (1.0f - s) + music[i * 2 + 1] * s) * mix->music_gain;
+                if (++mix->fade_pos >= mix->fade_len) {
+                    mix->prev_music = NULL; mix->fade_pos = mix->fade_len = 0;
+                }
+            }
+            if (mix) for (size_t j = 0; j < 2; ++j) {
+                l += ambient[j][i * 2] * mix->amb_gain[j];
+                r += ambient[j][i * 2 + 1] * mix->amb_gain[j];
+            }
+            for (size_t j = 0; j < active_count; ++j) {
+                sc3k_audio_voice_t *v = &mix->voices[active_voices[j]];
                 if (!v->pcm) continue;
                 l += v->pcm[v->position * v->channels] * v->left_gain;
                 r += v->pcm[v->position * v->channels + (v->channels - 1)] * v->right_gain;
                 if (++v->position == v->frames) v->pcm = NULL;
             }
-            if (l > 32767.0f) l = 32767.0f;
-            if (l < -32768.0f) l = -32768.0f;
-            if (r > 32767.0f) r = 32767.0f;
-            if (r < -32768.0f) r = -32768.0f;
+            if (!(fabsf(l) <= 24576.0f)) l = soft_clip(l);
+            if (!(fabsf(r) <= 24576.0f)) r = soft_clip(r);
             out[i * 2] = (int16_t)l; out[i * 2 + 1] = (int16_t)r;
         }
         out += count * 2; frames -= count;

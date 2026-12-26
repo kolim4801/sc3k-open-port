@@ -390,12 +390,40 @@ static inline uint8_t clamp_land_value(int32_t value)
     return (uint8_t)(value > 255 ? 255 : value);
 }
 
+#if defined(__SSE2__)
+static inline __m128i diffuse_neutral_8(const uint8_t *n, const uint8_t *c,
+                                        const uint8_t *s, int dx, __m128i zero)
+{
+    __m128i center = _mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i *)(const void *)(c + dx)), zero);
+    __m128i sum = _mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i *)(const void *)(n + dx)), zero);
+    sum = _mm_add_epi16(sum, _mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i *)(const void *)(s + dx)), zero));
+    sum = _mm_add_epi16(sum, _mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i *)(const void *)(c + dx - 1)), zero));
+    sum = _mm_add_epi16(sum, _mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i *)(const void *)(c + dx + 1)), zero));
+    sum = _mm_srli_epi16(sum, 2);
+    return _mm_srli_epi16(_mm_add_epi16(_mm_add_epi16(center, _mm_slli_epi16(center, 1)), sum), 2);
+}
+#endif
+
 static inline void diffuse_neutral_pollution_row(
     int start, int end, const uint8_t *restrict pn, const uint8_t *restrict pc,
     const uint8_t *restrict ps, const uint8_t *restrict tr,
     const uint8_t *restrict sv, uint8_t *restrict dp, uint8_t *restrict dlv)
 {
-    for (int dx = start; dx < end; ++dx) {
+    int dx = start;
+#if defined(__SSE2__)
+    const __m128i zero = _mm_setzero_si128();
+    for (; dx + 8 <= end; dx += 8) {
+        __m128i traffic = _mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i *)(const void *)(tr + dx)), zero);
+        __m128i service = _mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i *)(const void *)(sv + dx)), zero);
+        __m128i pol = _mm_add_epi16(diffuse_neutral_8(pn, pc, ps, dx, zero), _mm_srli_epi16(traffic, 3));
+        pol = _mm_min_epi16(pol, _mm_set1_epi16(255));
+        __m128i lv = _mm_add_epi16(_mm_set1_epi16(128), _mm_slli_epi16(_mm_and_si128(service, _mm_set1_epi16(15)), 1));
+        lv = _mm_sub_epi16(_mm_sub_epi16(lv, _mm_srli_epi16(traffic, 2)), _mm_srli_epi16(pol, 1));
+        _mm_storel_epi64((__m128i *)(void *)(dp + dx), _mm_packus_epi16(pol, zero));
+        _mm_storel_epi64((__m128i *)(void *)(dlv + dx), _mm_packus_epi16(lv, zero));
+    }
+#endif
+    for (; dx < end; ++dx) {
         uint16_t pol = diffuse_byte(pc[dx], pn[dx], ps[dx], pc[dx - 1], pc[dx + 1])
             + (tr[dx] >> 3);
         if (pol > 255u)
@@ -415,7 +443,25 @@ static inline void diffuse_neutral_row(
     const uint8_t *restrict sv, uint8_t *restrict dp, uint8_t *restrict dc,
     uint8_t *restrict df, uint8_t *restrict dlv)
 {
-    for (int dx = start; dx < end; ++dx) {
+    int dx = start;
+#if defined(__SSE2__)
+    const __m128i zero = _mm_setzero_si128();
+    for (; dx + 8 <= end; dx += 8) {
+        __m128i traffic = _mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i *)(const void *)(tr + dx)), zero);
+        __m128i service = _mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i *)(const void *)(sv + dx)), zero);
+        __m128i pol = _mm_add_epi16(diffuse_neutral_8(pn, pc, ps, dx, zero), _mm_srli_epi16(traffic, 3));
+        pol = _mm_min_epi16(pol, _mm_set1_epi16(255));
+        __m128i crime = diffuse_neutral_8(cn, cc, cs, dx, zero);
+        __m128i fire = diffuse_neutral_8(fn, fc, fs, dx, zero);
+        __m128i lv = _mm_add_epi16(_mm_set1_epi16(128), _mm_slli_epi16(_mm_and_si128(service, _mm_set1_epi16(15)), 1));
+        lv = _mm_sub_epi16(_mm_sub_epi16(lv, _mm_srli_epi16(traffic, 2)), _mm_srli_epi16(_mm_add_epi16(pol, crime), 1));
+        _mm_storel_epi64((__m128i *)(void *)(dp + dx), _mm_packus_epi16(pol, zero));
+        _mm_storel_epi64((__m128i *)(void *)(dc + dx), _mm_packus_epi16(crime, zero));
+        _mm_storel_epi64((__m128i *)(void *)(df + dx), _mm_packus_epi16(fire, zero));
+        _mm_storel_epi64((__m128i *)(void *)(dlv + dx), _mm_packus_epi16(lv, zero));
+    }
+#endif
+    for (; dx < end; ++dx) {
         uint16_t pol = diffuse_byte(pc[dx], pn[dx], ps[dx], pc[dx - 1], pc[dx + 1])
             + (tr[dx] >> 3);
         if (pol > 255u)

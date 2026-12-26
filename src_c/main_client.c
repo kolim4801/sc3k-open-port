@@ -3,12 +3,16 @@
 #include "sc3k_internal.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -27,6 +31,73 @@ static sc3k_city_state_t state_a, state_b;
 static sc3k_world_meta_t world_meta;
 static sc3k_world_meta_t render_meta;
 static sc3k_world_meta_t net_ui_meta;
+
+typedef struct {
+    sc3k_sim_ext_t *ext;
+    const sc3k_city_info_t *info;
+    const sc3k_assets_t *assets;
+    bool *seeded;
+    const sc3k_world_meta_t *world_meta;
+} mp_sim_ext_ctx_t;
+
+static size_t mp_sim_ext_encode_cb(void *user, uint8_t *out, size_t cap)
+{
+    mp_sim_ext_ctx_t *ctx = user;
+    return sc3k_sim_ext_encode_snapshot(ctx->ext, out, cap);
+}
+
+static bool mp_sim_ext_decode_cb(void *user, const uint8_t *data, size_t len)
+{
+    mp_sim_ext_ctx_t *ctx = user;
+    if (!sc3k_sim_ext_decode_snapshot(ctx->ext, data, len, ctx->world_meta->active_map_size)) return false;
+    *ctx->seeded = true;
+    return true;
+}
+
+static bool mp_sim_ext_cb(void *user, const sc3k_net_sim_ext_act_t *act,
+                          sc3k_city_state_t *state, sc3k_world_meta_t *meta)
+{
+    mp_sim_ext_ctx_t *ctx = user;
+    if (ctx->ext && !*ctx->seeded) {
+        sc3k_sim_ext_reset(ctx->ext, (uint32_t)meta->global_seed, ctx->info->valid ? ctx->info->year : 2000);
+        *ctx->seeded = true;
+    }
+    return sc3k_sim_ext_apply_net_act(ctx->ext, state, meta, ctx->info, ctx->assets, act);
+}
+
+static bool ensure_dir_recursive(const char *dir)
+{
+    char path[1024];
+    size_t n = strlen(dir);
+    if (!n || n >= sizeof(path)) return false;
+    memcpy(path, dir, n + 1);
+    for (char *p = path + 1; ; ++p) {
+        if (*p != '/' && *p != '\0') continue;
+        char saved = *p;
+        *p = '\0';
+        if (mkdir(path, 0777) != 0 && errno != EEXIST) return false;
+        *p = saved;
+        if (!saved) break;
+    }
+    return true;
+}
+
+static bool sanitize_save_filename(const char *in, char *out, size_t cap)
+{
+    size_t n = strlen(in);
+    if (!n || strstr(in, "..")) return false;
+    for (size_t i = 0; i < n; ++i) {
+        unsigned char c = (unsigned char)in[i];
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+              (c >= '0' && c <= '9') || c == ' ' || c == '_' || c == '.' || c == '-'))
+            return false;
+    }
+    bool suffix = n >= 4 && strcasecmp(in + n - 4, ".sc3") == 0;
+    if (n + (suffix ? 0 : 4) >= cap) return false;
+    memcpy(out, in, n);
+    memcpy(out + n, suffix ? "" : ".sc3", suffix ? 1 : 5);
+    return true;
+}
 
 enum { BACKLOG_CMD = 1, BACKLOG_TRANSIT, BACKLOG_TRADE };
 
@@ -445,6 +516,18 @@ static bool pipe_try_finish(sim_pipe_t *pipe)
     return done;
 }
 
+static void step_sim_ext(sc3k_ui_state_t *ui, sc3k_city_state_t *city,
+                         const sc3k_city_info_t *info, const sc3k_assets_t *assets)
+{
+    sc3k_sim_ext_t *ext = ui->sim_ext;
+    if (!ext) return;
+    sc3k_sim_ext_step_tick(ext, city, &world_meta, info, assets, (uint8_t)(ui->net_multiplayer ? 0u : ui->building_tileset));
+    if (ext->last_sfx_kind) {
+        sc3k_ui_push_sfx(ui, ext->last_sfx_kind);
+        ext->last_sfx_kind = 0;
+    }
+}
+
 static void finish_sim_step(const sim_pipe_t *pipe, sc3k_city_state_t **front,
                             sc3k_city_state_t **back, sc3k_world_meta_t *frame_meta,
                             sc3k_render_ctx_t *render,
@@ -456,6 +539,7 @@ static void finish_sim_step(const sim_pipe_t *pipe, sc3k_city_state_t **front,
     *front = *back;
     *back = prev;
     world_meta = pipe->meta;
+    step_sim_ext(ui, *front, &ui->city_info, ui->assets);
     sync_city_render_cache(render, &world_meta, *front, *back, last_cadastral_status);
     *frame_meta = world_meta;
     if (!headless) {
@@ -552,9 +636,40 @@ static void setup_m6_megacity(sc3k_city_state_t *a, sc3k_city_state_t *b,
     sc3k_sim_step_tick(b, a, meta);
 }
 
+static sc3k_sfx_id_t sfx_for_command(const sc3k_tool_command_t *cmd)
+{
+    switch (cmd->cmd_kind) {
+    case SC3K_CMD_BULLDOZE_RECT: return SC3K_SFX_BULLDOZE;
+    case SC3K_CMD_BUILD_LINE:
+        switch (cmd->tool_subtype) {
+        case 101: case 106: return SC3K_SFX_LAY_RAIL;
+        case 102: return SC3K_SFX_LAY_POWER;
+        case 103: return SC3K_SFX_LAY_PIPE;
+        case 104: return SC3K_SFX_LAY_SUBWAY;
+        case 105: return SC3K_SFX_LAY_BRIDGE;
+        case 107: case 108: case 0: case 1: case 2: case 4: case 8: case 16: return SC3K_SFX_LAY_ROAD;
+        default: return SC3K_SFX_CLICK;
+        }
+    case SC3K_CMD_PAINT_RECT: case SC3K_CMD_FLOOD_FILL_ZONE:
+        return cmd->tool_subtype == 0 ? SC3K_SFX_UNZONE : SC3K_SFX_ZONE;
+    case SC3K_CMD_PLACE_BUILDING: return SC3K_SFX_BUILD_PLOP;
+    case SC3K_CMD_TERRAFORM:
+        switch (cmd->tool_subtype) {
+        case 0: return SC3K_SFX_RAISE_TER;
+        case 1: return SC3K_SFX_LOWER_TER;
+        case 2: return SC3K_SFX_LEVEL_TER;
+        case 3: return SC3K_SFX_LAY_WATER;
+        case 4: return SC3K_SFX_LAY_TREE;
+        default: return SC3K_SFX_CLICK;
+        }
+    default: return SC3K_SFX_CLICK;
+    }
+}
+
 int main(int argc, char **argv)
 {
     const char *data_dir = "/srv/storage/games/simcity-3000-unlimited";
+    bool data_dir_explicit = false;
     const char *city_path = NULL, *prefix = NULL, *music_path = NULL;
     const char *connect_spec = NULL;
     char connect_ip[64];
@@ -563,7 +678,7 @@ int main(int argc, char **argv)
     bool bench_m6 = false, hud = false, player_slot_set = false;
     bool start_paused = false, start_paused_set = false;
     bool wait_peers_set = false;
-    bool sim_ticks_set = false;
+    bool sim_ticks_set = false, no_audio = false, prev_query_popup = false, audio_disabled = false;
     int zoom = 2, rot = 0, frames = 0, width = 1280, height = 800;
     int vsync_mode = 1;
     int workers = 0, sim_ticks = 0, host_port = 0, connect_port = 0, player_slot_arg = 1;
@@ -573,22 +688,31 @@ int main(int argc, char **argv)
     sc3k_platform_t *plat = NULL;
     sc3k_render_ctx_t *render = NULL;
     sc3k_net_ctx_t *net = NULL;
+    bool mp_ext_seeded = false;
+    uint64_t last_mp_ext_tick = 0;
+    mp_sim_ext_ctx_t mp_cb_ctx = {0};
     sim_pipe_t pipe = {0};
     net_backlog_t net_backlog = {0};
     sc3k_xa_stream_t *music = NULL;
+    sc3k_audio_bank_t *audio_bank = NULL;
     sc3k_audio_mixer_t mixer;
     enum { MUSIC_RATE = 22050 }; /* SDL audio input rate */
     sc3k_ui_state_t ui = {0};
+    char save_dir[1024] = {0};
+    sc3k_city_catalog_t city_catalog = {0};
     sc3k_city_info_t city_info = {0};
+    sc3k_sim_ext_t *sim_ext = NULL;
     uint32_t *pixels;
     int fb_width, fb_height, result = 1;
 
+    sc3k_audio_mixer_init(&mixer);
     for (int i = 1; i < argc; ++i) {
         const char *arg = argv[i];
         if (!strcmp(arg, "--headless")) { headless = true; interactive_flags = true; }
         else if (!strcmp(arg, "--gate-m1")) { gate = true; interactive_flags = true; }
         else if (!strcmp(arg, "--bench-m1")) { bench = true; interactive_flags = true; }
         else if (!strcmp(arg, "--bench-m6")) { bench_m6 = true; interactive_flags = true; }
+        else if (!strcmp(arg, "--no-audio")) { no_audio = true; }
         else if (!strcmp(arg, "--hud")) { hud = true; interactive_flags = true; }
         else if (!strcmp(arg, "--paused")) { start_paused = true; start_paused_set = true; interactive_flags = true; }
         else if (!strcmp(arg, "--unpaused")) { start_paused = false; start_paused_set = true; interactive_flags = true; }
@@ -603,7 +727,7 @@ int main(int argc, char **argv)
                  !strcmp(arg, "--wait-peers")) {
             if (++i == argc) { fprintf(stderr, "Missing value for %s\n", arg); return 1; }
             const char *value = argv[i];
-            if (!strcmp(arg, "--data-dir")) data_dir = value;
+            if (!strcmp(arg, "--data-dir")) { data_dir = value; data_dir_explicit = true; }
             else if (!strcmp(arg, "--load-city")) city_path = value;
             else if (!strcmp(arg, "--music")) { music_path = value; interactive_flags = true; }
             else if (!strcmp(arg, "--screenshot")) { prefix = value; interactive_flags = true; }
@@ -684,7 +808,7 @@ invalid:
     sc3k_parallel_set_workers(workers ? workers : sc3k_parallel_recommended_workers());
     sc3k_sim_init(&state_a, &world_meta, 0, SC3K_RULESET_CLASSIC_3000);
     sc3k_sim_init(&state_b, &world_meta, 0, SC3K_RULESET_CLASSIC_3000);
-    bool no_display_smoke = !interactive_flags && !city_path &&
+    bool no_display_smoke = !interactive_flags && !city_path && !data_dir_explicit &&
                             !getenv("DISPLAY") && !getenv("WAYLAND_DISPLAY");
     if (no_display_smoke || (headless && !sim_ticks_set) || gate || bench || bench_m6)
         sc3k_sim_step_tick(&state_a, &state_b, &world_meta);
@@ -692,7 +816,7 @@ invalid:
         result = 0;
         goto cleanup;
     }
-    if (music_path) {
+    if (music_path && !no_audio && !headless && !gate && !bench && !bench_m6) {
         uint32_t rate;
         music = sc3k_xa_stream_open_file(music_path, true);
         if (!music) { fprintf(stderr, "Could not open XA music: %s\n", music_path); goto cleanup; }
@@ -701,7 +825,6 @@ invalid:
             fprintf(stderr, "XA music must use %d Hz: %s\n", MUSIC_RATE, music_path);
             goto cleanup;
         }
-        sc3k_audio_mixer_init(&mixer);
         sc3k_audio_mixer_set_music(&mixer, music, 1.0f);
     }
     if (city_path && city_path[0] != '/' && access(city_path, F_OK) != 0) {
@@ -712,11 +835,36 @@ invalid:
         city_path = resolved_path;
     }
     assets = sc3k_assets_open(data_dir);
-    if (!assets) { fprintf(stderr, "Could not open assets in %s\n", data_dir); goto cleanup; }
+    if (!assets && (data_dir_explicit || headless || gate || bench || bench_m6)) {
+        fprintf(stderr, "Could not open assets in %s\n", data_dir); goto cleanup;
+    }
     if ((gate || bench) && !city_path) { fprintf(stderr, "A city is required for M1 gate and benchmark\n"); goto cleanup; }
-    if (city_path && !sc3k_load_sc3_city_info(city_path, &state_a, &world_meta, &city_info)) {
+    if (!gate && !bench && !bench_m6) {
+        sim_ext = calloc(1, sizeof(*sim_ext));
+        if (!sim_ext) { fprintf(stderr, "Could not allocate simulation extension\n"); goto cleanup; }
+    }
+    if (!assets && !headless && !bench && !bench_m6) {
+        snprintf(ui.toast_msg, sizeof(ui.toast_msg), "PROCEDURAL MODE - PASS --data-dir FOR RETAIL ASSETS");
+        ui.toast_ttl_ms = 5000;
+    }
+    if (city_path && !sc3k_load_sc3_city_ext(city_path, &state_a, &world_meta, &city_info, sim_ext)) {
         fprintf(stderr, "Could not load city: %s\n", city_path);
         goto cleanup;
+    }
+    if (city_path && sim_ext) {
+        if (host_port || connect_spec) {
+            bool has_custom = sim_ext->custom_bld_ref_count > 0;
+            for (unsigned z = 0; !has_custom && z < SC3K_MAX_SIZE; ++z)
+                for (unsigned x = 0; !has_custom && x < SC3K_MAX_SIZE; ++x)
+                    has_custom = state_a.building_id[z][x] >= SC3K_CUSTOM_BLD_BASE &&
+                                 state_a.building_id[z][x] < SC3K_CUSTOM_BLD_BASE + SC3K_CUSTOM_BLD_RANGE;
+            if (has_custom) {
+                fprintf(stderr, "Custom .bld buildings are supported in single-player only\n");
+                goto cleanup;
+            }
+        } else {
+            sc3k_sim_ext_remap_custom_blds(sim_ext, &state_a, assets);
+        }
     }
     if (bench_m6) setup_m6_megacity(&state_a, &state_b, &world_meta);
     if (bench || bench_m6) { width = 1280; height = 800; }
@@ -734,6 +882,7 @@ invalid:
     ui.display_population = city_info.population;
     ui.display_population_valid = false;
     ui.world_meta = &world_meta;
+    ui.last_autosave_month = world_meta.current_month_index;
     ui.ui_scale = sc3k_platform_display_scale(plat);
     ui.split_layout = split;
     ui.viewports[0].cam_x = world_meta.active_map_size * 0.5f;
@@ -750,6 +899,31 @@ invalid:
         ui.split_layout = saved_split;
         ui.viewports[0] = saved_vp0;
         ui.viewports[1] = saved_vp0;
+    }
+
+    if (sim_ext && !city_path)
+        sc3k_sim_ext_init(sim_ext, (uint32_t)world_meta.global_seed, city_info.valid ? city_info.year : 2000);
+    if (sim_ext && city_path && !sim_ext->txes_loaded) {
+        sc3k_sim_ext_setup_scenario(sim_ext, city_path, world_meta.current_month_index);
+        if (sim_ext->scenario.active) {
+            sc3k_sim_ext_start_scenario_events(sim_ext, &state_a, &world_meta);
+            if (!bench && !bench_m6 && !headless && !host_port && !connect_spec)
+                sc3k_ui_dialog_open(&ui, SC3K_DIALOG_PETITION);
+        }
+    }
+    ui.sim_ext = sim_ext;
+
+    if (!headless && !gate && !bench && !bench_m6) {
+        (void)sc3k_default_save_dir(save_dir, sizeof(save_dir));
+        (void)sc3k_catalog_scan(data_dir, save_dir, &city_catalog);
+        ui.city_catalog = &city_catalog;
+    }
+
+    if (!headless && !gate && !bench && !bench_m6 && !no_audio) {
+        audio_bank = sc3k_audio_bank_open(data_dir);
+        ui.audio_bank = audio_bank;
+        if (audio_bank) (void)sc3k_audio_bank_play_sfx_at(audio_bank, &mixer, SC3K_SFX_STARTUP, 0.0f, 0.65f);
+        if (!music_path && audio_bank) (void)sc3k_audio_bank_jukebox_select(audio_bank, &mixer, 0);
     }
 
     if (gate) {
@@ -863,6 +1037,7 @@ invalid:
     } else {
         const uint64_t ns_per_second = UINT64_C(1000000000);
         uint64_t last_audio_ns = 0, audio_remainder = 0;
+        uint64_t last_ambient_ns = 0;
         uint64_t last_ticker_ns = 0, ticker_remainder_ns = 0;
         uint64_t next_tick_ns = 0;
         uint64_t pending_transit_seq[SC3K_MAX_TRANSIT_LINES] = {0};
@@ -875,6 +1050,9 @@ invalid:
         sc3k_city_state_t *back = &state_b;
         sc3k_input_state_t input;
         bool client_connected = false;
+        mp_ext_seeded = !connect_spec || city_path != NULL;
+        last_mp_ext_tick = world_meta.current_tick;
+        mp_cb_ctx = (mp_sim_ext_ctx_t){ sim_ext, &city_info, assets, &mp_ext_seeded, &world_meta };
         uint8_t cursor_clear_retransmits = 0;
         sc3k_remote_cursor_t last_sent_cursor = {0};
         bool has_last_cursor = false;
@@ -891,6 +1069,7 @@ invalid:
                     sc3k_city_state_t *prev = front;
                     front = back;
                     back = prev;
+                    if (sim_ext) sc3k_sim_ext_step_tick(sim_ext, front, &world_meta, &city_info, assets, (uint8_t)(ui.net_multiplayer ? 0u : ui.building_tileset));
                 }
                 size_t buildings = 0, rci = 0, tiles = 0;
                 for (int y = 0; y < SC3K_MAX_SIZE; ++y) {
@@ -968,6 +1147,10 @@ invalid:
                 goto cleanup;
             }
             ui.net_multiplayer = (net != NULL);
+            if (net) {
+                sc3k_net_set_sim_ext_callback(net, mp_sim_ext_cb, &mp_cb_ctx);
+                sc3k_net_set_sim_ext_sync_callbacks(net, mp_sim_ext_encode_cb, mp_sim_ext_decode_cb, &mp_cb_ctx);
+            }
             if (net) net_ui_meta = world_meta;
             ui.net_client = (connect_spec != NULL);
         }
@@ -980,6 +1163,10 @@ invalid:
         const sc3k_city_state_t *rendered_front = NULL;
         uint64_t rendered_tick = UINT64_MAX;
         bool frame_dirty = false;
+        char last_ext_headline[192] = {0};
+        uint64_t ext_headline_until_ns = 0;
+        ui.anim_enabled = !headless && !gate && !bench && !bench_m6;
+        uint64_t last_camera_ns = 0;
         for (int i = 0; !frames || i < frames; i += frames != 0) {
             uint64_t frame_start = headless ? 0 : sc3k_monotonic_ns();
             if (pipe.busy) {
@@ -995,7 +1182,7 @@ invalid:
 
             bool last_frame = frames && i + 1 >= frames;
             if (!headless && !net && pipe.busy &&
-                (ui.ctrl.menu_open || ui.ctrl.attach_open || ui.ctrl.radial_open || last_frame)) {
+                (ui.ctrl.menu_open || ui.ctrl.attach_open || ui.ctrl.radial_open || ui.active_dialog != SC3K_DIALOG_NONE || last_frame)) {
                 pipe_wait(&pipe);
                 finish_sim_step(&pipe, &front, &back, &render_meta, render,
                                 last_cadastral_status, headless, plat, &ui, &input);
@@ -1020,6 +1207,182 @@ invalid:
             if (!polled && !ui.quit_requested) {
                 fprintf(stderr, "Platform polling failed\n"); goto cleanup;
             }
+            if (!headless) {
+                float dt_sec = last_camera_ns && frame_start > last_camera_ns
+                    ? (float)(frame_start - last_camera_ns) * 1.0e-9f : 0.0f;
+                if (dt_sec > 0.1f) dt_sec = 0.1f;
+                last_camera_ns = frame_start;
+                if (ui.tod_cycle_enabled && !ui.sim_paused) {
+                    ui.tod_phase = fmodf(ui.tod_phase + dt_sec * 0.025f, 3.0f);
+                    ui.time_of_day = ui.tod_phase < 0.5f || ui.tod_phase >= 2.5f ? 0u : ui.tod_phase < 1.5f ? 1u : 2u;
+                    frame_dirty = true;
+                }
+                for (int v = 0; v < 2; ++v)
+                    if (ui.cam_glide_active[v] || ui.cam_vel_x[v] != 0.0f || ui.cam_vel_z[v] != 0.0f)
+                        frame_dirty = true;
+                sc3k_ui_step_camera_smooth(&ui, &world_meta, dt_sec);
+            }
+            if (ui.pending_action == SC3K_UI_ACT_SNAPSHOT) {
+                char dir[2048], path[2200];
+                int dn = snprintf(dir, sizeof(dir), "%s/Snapshots", save_dir);
+                bool ok = ensure_dir_recursive(save_dir) && dn >= 0 && (size_t)dn < sizeof(dir) &&
+                          (mkdir(dir, 0777) == 0 || errno == EEXIST);
+                pixels = sc3k_platform_framebuffer(plat, &fb_width, &fb_height);
+                ok = ok && pixels;
+                if (ok) {
+                    int fd = -1;
+                    time_t stamp = time(NULL);
+                    for (unsigned seq = 0;; ++seq) {
+                        int pn = snprintf(path, sizeof(path), "%s/snap_%jd_%03u.bmp", dir, (intmax_t)stamp, seq);
+                        if (pn < 0 || (size_t)pn >= sizeof(path)) break;
+                        fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+                        if (fd >= 0 || errno != EEXIST || seq == UINT_MAX) break;
+                    }
+                    ok = fd >= 0 && sc3k_save_bmp_rgba_fd(fd, pixels, fb_width, fb_height, fb_width);
+                    if (!ok && fd >= 0) unlink(path);
+                }
+                snprintf(ui.toast_msg, sizeof(ui.toast_msg), "SNAPSHOT %s", ok ? "SAVED" : "FAILED");
+                ui.toast_ttl_ms = 3000;
+                ui.pending_action = SC3K_UI_ACT_NONE;
+            }
+            if (ui.pending_action == SC3K_UI_ACT_JUKEBOX_NEXT ||
+                ui.pending_action == SC3K_UI_ACT_JUKEBOX_PREV ||
+                ui.pending_action == SC3K_UI_ACT_JUKEBOX_SHUFFLE) {
+                if (audio_bank) {
+                    if (ui.pending_action != SC3K_UI_ACT_JUKEBOX_SHUFFLE && music) {
+                        sc3k_audio_mixer_set_music(&mixer, NULL, 0); sc3k_xa_stream_close(music); music = NULL;
+                    }
+                    if (ui.pending_action == SC3K_UI_ACT_JUKEBOX_NEXT) (void)sc3k_audio_bank_jukebox_next(audio_bank, &mixer);
+                    else if (ui.pending_action == SC3K_UI_ACT_JUKEBOX_PREV) (void)sc3k_audio_bank_jukebox_prev(audio_bank, &mixer);
+                    else sc3k_audio_bank_set_shuffle(audio_bank, !sc3k_audio_bank_get_shuffle(audio_bank));
+                }
+                ui.pending_action = SC3K_UI_ACT_NONE;
+            }
+            if (!net && ui.pending_action != SC3K_UI_ACT_NONE) {
+                if (pipe.busy) {
+                    pipe_wait(&pipe);
+                    finish_sim_step(&pipe, &front, &back, &render_meta, render,
+                                    last_cadastral_status, headless, plat, &ui, &input);
+                }
+                switch (ui.pending_action) {
+                case SC3K_UI_ACT_QUICKSAVE:
+                case SC3K_UI_ACT_SAVE_CITY: {
+                    bool quicksave = ui.pending_action == SC3K_UI_ACT_QUICKSAVE;
+                    bool retail_export = !quicksave && ui.save_retail_compat;
+                    if (quicksave && !ui.quicksave_name[0]) {
+                        sc3k_ui_dialog_open(&ui, SC3K_DIALOG_FILES_SAVE);
+                        snprintf(ui.toast_msg, sizeof(ui.toast_msg), "CHOOSE SAVE NAME");
+                        ui.toast_ttl_ms = 3000;
+                        break;
+                    }
+                    char name[1024], path[2048];
+                    bool ok = sanitize_save_filename(quicksave ? ui.quicksave_name : ui.pending_path, name, sizeof(name)) && ensure_dir_recursive(save_dir);
+                    int len = ok ? snprintf(path, sizeof(path), "%s/%s", save_dir, name) : -1;
+                    if (sim_ext) sc3k_sim_ext_capture_custom_blds(sim_ext, front, assets);
+                    ok = ok && len >= 0 && (size_t)len < sizeof(path) &&
+                         (retail_export ? sc3k_save_sc3_city_retail_compat_assets(path, front, &world_meta, &city_info, assets) :
+                          sc3k_save_sc3_city_ext_assets(path, front, &world_meta, &city_info, sim_ext, assets));
+                    if (ok) {
+                        if (!quicksave && !retail_export) {
+                            size_t nlen = strlen(name);
+                            if (nlen < sizeof(ui.quicksave_name)) memcpy(ui.quicksave_name, name, nlen + 1);
+                            else ui.quicksave_name[0] = '\0';
+                        }
+                        sc3k_catalog_free(&city_catalog);
+                        (void)sc3k_catalog_scan(data_dir, save_dir, &city_catalog);
+                        if (!quicksave) sc3k_ui_dialog_close(&ui);
+                    }
+                    if (!quicksave || (!ok && retail_export))
+                        snprintf(ui.dialog_status_msg, sizeof(ui.dialog_status_msg), "%s", ok ? "Saved city" : retail_export ? "RETAIL EXPORT REQUIRES 64-256 MAP, NO .BLD, TIER 0-2" : "Save failed");
+                    snprintf(ui.toast_msg, sizeof(ui.toast_msg), "%s", ok ? (quicksave ? "QUICKSAVED" : "CITY SAVED") : retail_export ? "RETAIL EXPORT REJECTED" : quicksave ? "QUICKSAVE FAILED" : "SAVE FAILED");
+                    ui.toast_ttl_ms = quicksave ? 2500 : 3000;
+                    break;
+                }
+                case SC3K_UI_ACT_LOAD_CITY: {
+                    ui.quicksave_name[0] = '\0';
+                    sc3k_city_state_t *tmp = aligned_alloc(_Alignof(sc3k_city_state_t), sizeof(sc3k_city_state_t));
+                    sc3k_sim_ext_t *tmp_ext = sim_ext ? malloc(sizeof(*tmp_ext)) : NULL;
+                    sc3k_world_meta_t tmp_meta = {0};
+                    sc3k_city_info_t tmp_info = {0};
+                    bool ok = tmp && (!sim_ext || tmp_ext) &&
+                        sc3k_load_sc3_city_ext(ui.pending_path, tmp, &tmp_meta, &tmp_info, tmp_ext);
+                    if (ok) {
+                        if (tmp_ext) sc3k_sim_ext_remap_custom_blds(tmp_ext, tmp, assets);
+                        *front = *tmp; *back = *tmp;
+                        world_meta = tmp_meta; city_info = tmp_info;
+                        ui.last_autosave_month = world_meta.current_month_index;
+                        if (sim_ext) *sim_ext = *tmp_ext;
+                        if (sim_ext && !sim_ext->txes_loaded) {
+                            sc3k_sim_ext_setup_scenario(sim_ext, ui.pending_path, world_meta.current_month_index);
+                            if (sim_ext->scenario.active) {
+                                sc3k_sim_ext_start_scenario_events(sim_ext, front, &world_meta);
+                                if (!bench && !bench_m6 && !headless && !host_port && !connect_spec)
+                                    sc3k_ui_dialog_open(&ui, SC3K_DIALOG_PETITION);
+                            }
+                        }
+                        last_ext_headline[0] = '\0'; ext_headline_until_ns = 0;
+                        ui.city_info = city_info;
+                        ui.display_population_valid = false;
+                        ui.viewports[0].cam_x = ui.viewports[0].cam_z = world_meta.active_map_size * 0.5f;
+                        sc3k_render_invalidate_all(render);
+                        sc3k_ui_invalidate_minimap();
+                        render_meta = world_meta; input.map_size = world_meta.active_map_size;
+                    } else snprintf(ui.dialog_status_msg, sizeof(ui.dialog_status_msg), "Load failed");
+                    snprintf(ui.toast_msg, sizeof(ui.toast_msg), "%s", ok ? "CITY LOADED" : "LOAD FAILED");
+                    ui.toast_ttl_ms = 3000;
+                    free(tmp_ext); free(tmp);
+                    break;
+                }
+                case SC3K_UI_ACT_NEW_CITY:
+                    ui.quicksave_name[0] = '\0';
+                    if (sc3k_generate_new_city(front, &world_meta, &city_info, &ui.new_city_draft)) {
+                        ui.last_autosave_month = world_meta.current_month_index;
+                        *back = *front;
+                        if (sim_ext) sc3k_sim_ext_reset(sim_ext, (uint32_t)world_meta.global_seed, city_info.year);
+                        if (sim_ext) {
+                            sim_ext->petition = (sc3k_petition_t){0};
+                            sc3k_sim_ext_setup_scenario(sim_ext, NULL, world_meta.current_month_index);
+                        }
+                        last_ext_headline[0] = '\0'; ext_headline_until_ns = 0;
+                        ui.city_info = city_info; ui.display_population_valid = false;
+                        ui.viewports[0].cam_x = ui.viewports[0].cam_z = world_meta.active_map_size * 0.5f;
+                        sc3k_render_invalidate_all(render); sc3k_ui_invalidate_minimap();
+                        render_meta = world_meta; input.map_size = world_meta.active_map_size;
+                    }
+                    break;
+                case SC3K_UI_ACT_RUN_CHEAT:
+                    (void)sc3k_ui_dialog_submit_cheat(&ui, front, &world_meta);
+                    *back = *front;
+                    render_meta = world_meta;
+                    sc3k_render_invalidate_all(render);
+                    frame_dirty = true;
+                    break;
+                case SC3K_UI_ACT_TRIGGER_DISASTER:
+                    if (sim_ext && world_meta.active_map_size) {
+                        int cx = (int)ui.viewports[0].cam_x, cz = (int)ui.viewports[0].cam_z;
+                        if (cx < 0) cx = 0;
+                        if (cz < 0) cz = 0;
+                        if (cx >= world_meta.active_map_size) cx = world_meta.active_map_size - 1;
+                        if (cz >= world_meta.active_map_size) cz = world_meta.active_map_size - 1;
+                        (void)sc3k_sim_ext_trigger_disaster(sim_ext, front, &world_meta, ui.pending_disaster_kind, (uint16_t)cx, (uint16_t)cz);
+                        sc3k_render_invalidate_chunks(render, front->chunk_dirty_bits, world_meta.active_map_size, false);
+                        if (sim_ext->last_sfx_kind) { sc3k_ui_push_sfx(&ui, sim_ext->last_sfx_kind); sim_ext->last_sfx_kind = 0; }
+                    }
+                    break;
+                default: break;
+                }
+                ui.pending_action = SC3K_UI_ACT_NONE;
+            }
+            if (ui.ctrl.query_popup_open && !prev_query_popup && audio_bank) {
+                unsigned qx = ui.ctrl.query_tile_x, qy = ui.ctrl.query_tile_y;
+                if (qx < SC3K_MAX_SIZE && qy < SC3K_MAX_SIZE) {
+                    float pan = ((float)qx - ui.viewports[0].cam_x) / 16.0f;
+                    if (pan < -0.85f) pan = -0.85f;
+                    if (pan > 0.85f) pan = 0.85f;
+                    (void)sc3k_audio_bank_play_query_spatial_powered(audio_bank, &mixer, front->building_id[qy][qx], front->zone_type[qy][qx], (front->utility_mask[qy][qx] & SC3K_UTILITY_WATER_TILE) != 0, (front->utility_mask[qy][qx] & 1u) != 0, pan, 1.0f);
+                }
+            }
+            prev_query_popup = ui.ctrl.query_popup_open;
             if (!net && pipe.busy && edit_count > 0) {
                 pipe_wait(&pipe);
                 finish_sim_step(&pipe, &front, &back, &render_meta, render,
@@ -1034,6 +1397,11 @@ invalid:
                             sc3k_render_invalidate_cmd(render, front, &world_meta, &edits[k].cmd,
                                                       pre_poll_map_size, prev_dirty);
                             applied = true;
+                            if (!(edits[k].cmd.modifiers & SC3K_MOD_COST_PREVIEW)) {
+                                sc3k_ui_push_sfx(&ui, sfx_for_command(&edits[k].cmd));
+                            }
+                        } else if (!(edits[k].cmd.modifiers & SC3K_MOD_COST_PREVIEW)) {
+                            sc3k_ui_push_sfx(&ui, SC3K_SFX_ERROR);
                         }
                     } else if (edits[k].kind == SC3K_POLL_EDIT_TRANSIT) {
                         if (edits[k].slot < SC3K_MAX_TRANSIT_LINES) {
@@ -1054,6 +1422,32 @@ invalid:
             if (net && !can_queue_edits) {
                 net_ui_meta = prev_net_ui_meta;
                 edit_count = 0;
+            }
+            if (net && ui.mp_ext_queue_len) {
+                size_t sent = 0;
+                while (sent < ui.mp_ext_queue_len && sc3k_net_queue_sim_ext(net, &ui.mp_ext_queue[sent]))
+                    ++sent;
+                if (sent < ui.mp_ext_queue_len) {
+                    size_t rem = ui.mp_ext_queue_len - sent;
+                    if (sent > 0)
+                        memmove(ui.mp_ext_queue, ui.mp_ext_queue + sent, rem * sizeof(ui.mp_ext_queue[0]));
+                    snprintf(ui.dialog_status_msg, sizeof(ui.dialog_status_msg), "NET QUEUE FULL; RETRYING");
+                }
+                ui.mp_ext_queue_len -= sent;
+            }
+            if (ui.autosave_enabled && !net && !headless && !bench && !bench_m6 && !pipe.busy &&
+                (uint32_t)world_meta.current_month_index >= (uint32_t)ui.last_autosave_month + 60u) {
+                ui.last_autosave_month = world_meta.current_month_index;
+                char path[2048];
+                int len = snprintf(path, sizeof(path), "%s/autosave_%u.sc3", save_dir, (unsigned)ui.autosave_slot);
+                if (len >= 0 && (size_t)len < sizeof(path) && ensure_dir_recursive(save_dir)) {
+                    if (sim_ext) sc3k_sim_ext_capture_custom_blds(sim_ext, front, assets);
+                    if (sc3k_save_sc3_city_ext_assets(path, front, &world_meta, &city_info, sim_ext, assets)) {
+                        ui.autosave_slot ^= 1u;
+                        snprintf(ui.toast_msg, sizeof(ui.toast_msg), "AUTOSAVED");
+                        ui.toast_ttl_ms = 2500;
+                    }
+                }
             }
             if (headless && ui.quit_requested) break;
 
@@ -1128,6 +1522,20 @@ invalid:
                     bool refresh_cursor = false;
                     if (connect_spec != NULL || tick_due) {
                         if (sc3k_net_step_buffers(net, &front, &back, &world_meta)) {
+                            if (sim_ext && !mp_ext_seeded) {
+                                sc3k_sim_ext_reset(sim_ext, (uint32_t)world_meta.global_seed, city_info.valid ? city_info.year : 2000);
+                                mp_ext_seeded = true;
+                            }
+                            bool ext_step_ready = true;
+                            if (ui.net_client) {
+                                bool sync_ok;
+                                uint64_t sync_tick = sc3k_net_ext_sync_tick(net, &sync_ok);
+                                ext_step_ready = sync_ok && world_meta.current_tick > sync_tick;
+                            }
+                            if (ext_step_ready && world_meta.current_tick > last_mp_ext_tick) {
+                                step_sim_ext(&ui, front, &city_info, assets);
+                                last_mp_ext_tick = world_meta.current_tick;
+                            }
                             /* A committed turn can include both local and remote edits. */
                             sync_city_render_cache(render, &world_meta, front, back, last_cadastral_status);
                             ui.sim_single_step = false;
@@ -1205,7 +1613,7 @@ invalid:
                         sc3k_render_invalidate_all(render);
                     }
                     render_meta = world_meta;
-                    if (!ui.quit_requested && tick_due && !pipe.busy) {
+                    if (!ui.quit_requested && tick_due && !pipe.busy && ui.active_dialog == SC3K_DIALOG_NONE) {
                         ui.sim_single_step = false;
                         next_tick_ns = now + UINT64_C(50000000) / speed;
                         if (last_frame) {
@@ -1213,6 +1621,7 @@ invalid:
                             sc3k_city_state_t *prev = front;
                             front = back;
                             back = prev;
+                            step_sim_ext(&ui, front, &city_info, assets);
                             sync_city_render_cache(render, &world_meta, front, back, last_cadastral_status);
                             render_meta = world_meta;
                             input.map_size = world_meta.active_map_size;
@@ -1226,14 +1635,14 @@ invalid:
             }
 
             uint32_t ticker_dt_ms = 16;
+            uint64_t ticker_now = sc3k_monotonic_ns();
+            if (!ticker_now) { fprintf(stderr, "Ticker clock failed\n"); goto cleanup; }
             if (!headless) {
-                uint64_t ticker_now = sc3k_monotonic_ns();
-                if (!ticker_now) { fprintf(stderr, "Ticker clock failed\n"); goto cleanup; }
                 ticker_dt_ms = 0;
                 if (last_ticker_ns && ticker_now > last_ticker_ns) {
                     uint64_t elapsed = ticker_now - last_ticker_ns;
-                    if (elapsed > ns_per_second / 4)
-                        elapsed = ns_per_second / 4;
+                    if (elapsed > UINT64_C(100000000))
+                        elapsed = UINT64_C(100000000);
                     uint64_t total_ns = elapsed + ticker_remainder_ns;
                     ticker_dt_ms = (uint32_t)(total_ns / UINT64_C(1000000));
                     ticker_remainder_ns = total_ns % UINT64_C(1000000);
@@ -1242,15 +1651,64 @@ invalid:
                     last_ticker_ns = ticker_now;
             }
             sc3k_ui_update_ticker(&ui, front, ui.world_meta, ticker_dt_ms);
+            ui.toast_ttl_ms = ticker_dt_ms >= ui.toast_ttl_ms ? 0 : ui.toast_ttl_ms - ticker_dt_ms;
+            if (sim_ext && sim_ext->latest_headline[0]) {
+                snprintf(last_ext_headline, sizeof(last_ext_headline), "%s", sim_ext->latest_headline);
+                ext_headline_until_ns = ticker_now + UINT64_C(12000000000);
+                sim_ext->latest_headline[0] = '\0';
+            }
+            if (ticker_now < ext_headline_until_ns)
+                snprintf(ui.ctrl.ticker_text, sizeof(ui.ctrl.ticker_text), "%s", last_ext_headline);
             pixels = sc3k_platform_framebuffer(plat, &fb_width, &fb_height);
             sc3k_render_resize(render, pixels, fb_width, fb_height);
+            if (ui.anim_enabled)
+                ui.anim_frame_ms += ticker_dt_ms;
             if (!sc3k_render_frame(render, front, &ui) || !sc3k_platform_present(plat)) {
                 fprintf(stderr, "Frame render or presentation failed\n"); goto cleanup;
             }
             frame_dirty = false;
             rendered_pixels = pixels; rendered_w = fb_width; rendered_h = fb_height;
             rendered_front = front; rendered_tick = render_meta.current_tick;
-            if (music) {
+            if ((music || audio_bank) && !audio_disabled) {
+                for (size_t i = 0; i < ui.sfx_queue_len; ++i)
+                    if (audio_bank) (void)sc3k_audio_bank_play_sfx_at(audio_bank, &mixer, ui.sfx_queue[i], ui.sfx_pan_queue[i], ui.sfx_gain_queue[i]);
+                ui.sfx_queue_len = 0;
+                if (audio_bank) {
+                    uint64_t now = sc3k_monotonic_ns();
+                    if (now && (!last_ambient_ns || now - last_ambient_ns >= UINT64_C(200000000))) {
+                        int n = world_meta.active_map_size;
+                        int cx = (int)ui.viewports[0].cam_x, cz = (int)ui.viewports[0].cam_z;
+                        int x0 = cx - 8, z0 = cz - 8, x1 = cx + 8, z1 = cz + 8;
+                        if (n > SC3K_MAX_SIZE) n = SC3K_MAX_SIZE;
+                        if (x0 < 0) x0 = 0;
+                        if (z0 < 0) z0 = 0;
+                        if (x1 > n) x1 = n;
+                        if (z1 > n) z1 = n;
+                        unsigned samples = 0, water = 0, trees = 0, city = 0, traffic = 0;
+                        for (int z = z0; z < z1; ++z) for (int x = x0; x < x1; ++x) {
+                            uint16_t id = front->building_id[z][x];
+                            uint8_t zone = front->zone_type[z][x];
+                            ++samples;
+                            water += (front->utility_mask[z][x] & SC3K_UTILITY_WATER_TILE) != 0;
+                            trees += id >= 6 && id <= 13;
+                            city += (zone >= 1 && zone <= 3 && id != 0) || zone == SC3K_ZONE_FOOTPRINT ||
+                                    (id >= 0x00c8 && id <= 0x00f4) || (id >= 0x2700 && id <= 0x273f) ||
+                                    (id >= 0x3001 && id <= 0x3006);
+                            traffic += (front->road_flags[z][x] & (SC3K_ROAD_STREET | SC3K_ROAD_AVENUE | SC3K_ROAD_HIGHWAY | SC3K_ROAD_ONEWAY_N | SC3K_ROAD_ONEWAY_E)) != 0 && front->traffic[z][x] > 40;
+                        }
+                        uint8_t disaster = 0;
+                        if (sim_ext) for (unsigned i = 0; i < SC3K_MAX_DISASTERS; ++i)
+                            if (sim_ext->disasters[i].active) { disaster = sim_ext->disasters[i].kind; break; }
+                        float scale = samples ? 1.0f / (float)samples : 0.0f;
+                        sc3k_audio_bank_update_ambient(audio_bank, &mixer, ui.viewports[0].zoom,
+                            (ui.viewports[0].overlay_mask & SC3K_OVERLAY_UNDERGROUND) != 0,
+                            city * scale, water * scale, trees * scale, traffic * scale,
+                            sim_ext && sim_ext->airport_count > 0, disaster);
+                        last_ambient_ns = now;
+                    }
+                    sc3k_audio_bank_sync_volumes(audio_bank, &mixer);
+                    if (!music) sc3k_audio_bank_jukebox_tick(audio_bank, &mixer);
+                }
                 int16_t audio[2 * (MUSIC_RATE / 10)];
                 int queued = sc3k_platform_audio_queued_frames(plat);
                 size_t audio_frames;
@@ -1278,12 +1736,18 @@ invalid:
                 if (audio_frames) {
                     sc3k_audio_mixer_render(&mixer, audio, audio_frames);
                     if (!sc3k_platform_audio_push(plat, audio, audio_frames)) {
-                        fprintf(stderr, "Could not queue music audio\n"); goto cleanup;
+                        audio_disabled = true;
                     }
                 }
             }
             if (!frames && !headless && frame_start) {
-                if (vsync_mode && !sc3k_platform_vsync_enabled(plat)) {
+                if (ui.anim_enabled && ui.sim_paused) {
+                    uint64_t elapsed = sc3k_monotonic_ns() - frame_start;
+                    if (elapsed < UINT64_C(50000000)) {
+                        const struct timespec delay = { .tv_nsec = (long)(UINT64_C(50000000) - elapsed) };
+                        (void)nanosleep(&delay, NULL);
+                    }
+                } else if (vsync_mode && !sc3k_platform_vsync_enabled(plat)) {
                     uint64_t elapsed = sc3k_monotonic_ns() - frame_start;
                     if (elapsed < UINT64_C(8333333)) {
                         uint64_t rem = UINT64_C(8333333) - elapsed;
@@ -1333,6 +1797,15 @@ invalid:
                 render_meta.current_tick != rendered_tick;
             if (need_render) {
                 sc3k_ui_update_ticker(&ui, front, ui.world_meta, 0);
+                uint64_t now = sc3k_monotonic_ns();
+                if (!now) { fprintf(stderr, "Ticker clock failed\n"); goto cleanup; }
+                if (sim_ext && sim_ext->latest_headline[0]) {
+                    snprintf(last_ext_headline, sizeof(last_ext_headline), "%s", sim_ext->latest_headline);
+                    ext_headline_until_ns = now + UINT64_C(12000000000);
+                    sim_ext->latest_headline[0] = '\0';
+                }
+                if (now < ext_headline_until_ns)
+                    snprintf(ui.ctrl.ticker_text, sizeof(ui.ctrl.ticker_text), "%s", last_ext_headline);
                 if (pixels != rendered_pixels || fb_width != rendered_w || fb_height != rendered_h)
                     sc3k_render_resize(render, pixels, fb_width, fb_height);
                 if (!sc3k_render_frame(render, front, &ui)) {
@@ -1346,9 +1819,16 @@ invalid:
     }
     result = 0;
 cleanup:
+    ui.city_catalog = NULL;
+    sc3k_catalog_free(&city_catalog);
+    ui.sim_ext = NULL;
+    free(sim_ext);
     free(net_backlog.data);
     pipe_shutdown(&pipe);
     sc3k_net_destroy(net);
+    ui.audio_bank = NULL;
+    sc3k_audio_mixer_set_music(&mixer, NULL, 0.0f);
+    sc3k_audio_bank_close(audio_bank);
     sc3k_xa_stream_close(music);
     sc3k_render_destroy(render);
     sc3k_platform_destroy(plat);
