@@ -1,27 +1,27 @@
 # sc3k-open-port — C23 + Ada 2022 city simulation with authentic SimCity 3000 Unlimited runtime UI
 
-> **v1.0.0 Stable Release**
+> **v1.0.1 Stable Release**
 > Linux `x86_64` and ARM64 (`aarch64`) `.run` and `.tar.gz` packages and a source archive are available. `x86_64` ships the full SDL3 GUI, Audio, Headless, and Dedicated Server; `aarch64` ships the full SDL3 GUI, Audio, Headless, and Dedicated Server (`SC3K_AARCH64_SDL3=1`, with zero-SDL3 `sc3k-dedicated`). Windows and macOS builds are not shipped yet. GPL-3.0-or-later; zero game data is shipped. Supply your own legally owned *SimCity 3000 Unlimited* installation.
 
 [Project Website](https://goodoldgames.dev/en/page/simcity-3000) · [Public Source Repo](https://github.com/kolim4801/sc3k-open-port) · [Original Game (GOG.com)](https://www.gog.com/en/game/simcity_3000_unlimited) · [Bug Forum](https://goodoldgames.dev/en/social/hashtag/bugreport?content_type=thread) · [Donate](https://goodoldgames.dev/en/page/donate)
 
-## Downloads (v1.0.0)
+## Downloads (v1.0.1)
 
-Download from [GitHub Releases](https://github.com/kolim4801/sc3k-open-port/releases/tag/v1.0.0). See also the [project website](https://goodoldgames.dev/en/page/simcity-3000).
+Download from [GitHub Releases](https://github.com/kolim4801/sc3k-open-port/releases/tag/v1.0.1). See also the [project website](https://goodoldgames.dev/en/page/simcity-3000).
 
-- `sc3k-open-port-1.0.0-linux-x86_64.run` (~632 KiB) — self-extracting installer.
-- `sc3k-open-port-1.0.0-linux-x86_64.tar.gz` (~631 KiB) — portable archive.
-- `sc3k-open-port-1.0.0-linux-aarch64.run` (~617 KiB) — self-extracting full SDL3 GUI/headless/dedicated installer.
-- `sc3k-open-port-1.0.0-linux-aarch64.tar.gz` (~616 KiB) — portable full SDL3 GUI/headless/dedicated archive.
-- `sc3k-open-port-1.0.0-src.tar.gz` — committed clean-room source archive.
-- `sc3k-open-port-1.0.0-SHA256SUMS.txt` — combined SHA-256 checksums for all five archives.
+- `sc3k-open-port-1.0.1-linux-x86_64.run` — self-extracting installer.
+- `sc3k-open-port-1.0.1-linux-x86_64.tar.gz` — portable archive.
+- `sc3k-open-port-1.0.1-linux-aarch64.run` — self-extracting full SDL3 GUI/headless/dedicated installer.
+- `sc3k-open-port-1.0.1-linux-aarch64.tar.gz` — portable full SDL3 GUI/headless/dedicated archive.
+- `sc3k-open-port-1.0.1-src.tar.gz` — committed clean-room source archive.
+- `sc3k-open-port-1.0.1-SHA256SUMS.txt` — combined SHA-256 checksums for all five archives.
 
 ## Installer Quickstart (`.run`)
 
 ```sh
-sha256sum -c sc3k-open-port-1.0.0-SHA256SUMS.txt --ignore-missing
-sh ./sc3k-open-port-1.0.0-linux-x86_64.run --data-dir /path/to/simcity-3000-unlimited
-"$HOME/.local/bin/sc3k-client" --load-city "/path/to/simcity-3000-unlimited/Cities/Berlin, Germany.sc3"
+grep -E '^[0-9a-f]{64}  sc3k-open-port-1\.0\.1-linux-x86_64\.run$' sc3k-open-port-1.0.1-SHA256SUMS.txt | sha256sum -c - && \
+  sh ./sc3k-open-port-1.0.1-linux-x86_64.run --data-dir /path/to/simcity-3000-unlimited && \
+  "$HOME/.local/bin/sc3k-client" --load-city "/path/to/simcity-3000-unlimited/Cities/Berlin, Germany.sc3"
 ```
 
 The installer also supports `--engine-only`, `--no-launcher`, and `--force`.
@@ -44,14 +44,16 @@ The installer also supports `--engine-only`, `--no-launcher`, and `--force`.
 
 ## Retail `SC3U.exe` parity
 
-Verified Phase 1 headless results; demand values are R/C/I.
+Verified v1.0.1 headless results. Demand values are R/C/I.
 
 | City | Results |
 | --- | --- |
-| Berlin (`Berlin, Germany.sc3`) | `2/9/2067` `pop=794,278`, `§117,006`, `ytd=+§257`, `demand=72/55/-106` → `3/1/2067` `pop=795,493`, `§117,006`, `ytd=+§503` → `12/31/2067` `pop=796,783`, `§117,006`, `ytd=+§2,696` → `1/1/2068` `§119,928`, `ytd=§0` → `1/1/2069` `§122,577` → `1/1/2070` `§125,110` → `1/15/2072` `pop=800,199`, `§130,550`, `buildings=14,027` (`demand=34/22/90`). |
-| Mount Herrang | `12/24/2007` `pop=23,164`, `§57,766`, `ytd=+§4,789`, `demand=89/1/-35` → `1/1/2008` `pop=23,301`, `§62,968`, `ytd=§0`. |
+| Berlin (`Berlin, Germany.sc3`) | `2/9/2067` `pop=794,278`, `§117,006`, `ytd=+§257`, `demand=72/55/-106` → `3/1/2067` `pop=794,733`, `§117,006`, `ytd=+§485` → `12/31/2067` `pop=796,783`, `§117,006`, `ytd=+§1,733` → `1/1/2068` `§118,798`, `ytd=§0` → `1/1/2069` `§119,394` → `1/1/2070` `pop=797,770`, `§120,108`, `buildings=13,738` (`demand=72/55/57`). |
+| Mount Herrang | `12/24/2007` `pop=23,164`, `§57,766`, `ytd=+§4,789`, `demand=89/1/-35` → `1/1/2008` `pop=23,164`, `§62,966`, `ytd=§0`. |
 | Roadless Paradise | `1/1/2000` `pop=0`, `§24,835`, `demand=0/0/0` → `1/1/2001` `pop=0`, `§22,891`. |
-| Seoul | `1/3/1999` `pop=498,577`, `§97,931`, `demand=58/44/53` → `1/3/2000` `pop=527,841`, `§73,734`. |
+| Seoul | `1/3/1999` `pop=498,577`, `§97,931`, `demand=58/44/53` → `1/3/2000` `pop=534,049`, `§73,863`. |
+| Moscow | `9/6/2065` `pop=929,879`, `§884,263` → `9/6/2066` `pop=934,102`, `§952,989` (zero power brownout). |
+| Farmsville | `5/17/1904` `pop=36,172`, `§45,724` → `5/17/1905` `pop=36,358`, `§48,111`. |
 
 Retail `SC3U.exe` settles annually on `1/1/YYYY` (Berlin: `§117,006` → `§118,239` → `§118,852` → `§120,086`).
 

@@ -23,8 +23,8 @@ void sc3k_networks_unpack_row_strip_c(
 void sc3k_sim_diffusion_chunk_c(
     const sc3k_city_state_t *prev, sc3k_city_state_t *next,
     uint32_t cy, uint32_t cx, uint8_t is_active, uint8_t copy_utility,
-    uint8_t all_neutral_districts, const uint32_t *pol_factor,
-    const uint32_t *crime_factor, const int32_t *lv_bonus);
+    uint8_t all_neutral_districts,
+    const uint32_t *pol_factor, const uint32_t *crime_factor, const int32_t *lv_bonus);
 
 void sc3k_sim_census_chunk_c(
     const sc3k_city_state_t *state, uint32_t base_y, uint32_t base_x,
@@ -192,6 +192,7 @@ bool sc3k_archive_open(sc3k_archive_t *archive, const char *path);
 void sc3k_archive_close(sc3k_archive_t *archive);
 size_t sc3k_assets_custom_bld_count(const sc3k_assets_t *assets);
 bool sc3k_assets_custom_bld_filename(const sc3k_assets_t *assets, uint16_t occ_id, char *out, size_t cap);
+uint16_t sc3k_assets_custom_bld_retail_fallback(const sc3k_assets_t *assets, uint16_t occ_id);
 uint16_t sc3k_assets_find_custom_bld_by_filename(const sc3k_assets_t *assets, const char *filename);
 bool sc3k_assets_custom_bld_info(const sc3k_assets_t *assets, size_t idx, uint16_t *occ_id,
                                  char *name_out, size_t name_cap, char *author_out, size_t author_cap);
@@ -309,7 +310,9 @@ typedef enum {
     SC3K_SFX_TORNADO, SC3K_SFX_RIOT, SC3K_SFX_UFO, SC3K_SFX_QUAKE,
     SC3K_SFX_QUERY_TREE, SC3K_SFX_QUERY_WATER,
     SC3K_SFX_PETITION_CHEER, SC3K_SFX_PETITION_BOO, SC3K_SFX_PETITION_POLITE,
-    SC3K_SFX_TAX_CHEER, SC3K_SFX_TAX_BOO, SC3K_SFX_STARTUP, SC3K_SFX_COUNT
+    SC3K_SFX_TAX_CHEER, SC3K_SFX_TAX_BOO, SC3K_SFX_STARTUP,
+    SC3K_SFX_WHIRLPOOL, SC3K_SFX_SPACE_JUNK, SC3K_SFX_LOCUSTS, SC3K_SFX_TOXIC_CLOUD,
+    SC3K_SFX_COUNT
 } sc3k_sfx_id_t;
 sc3k_audio_bank_t *sc3k_audio_bank_open(const char *data_dir);
 void sc3k_audio_bank_close(sc3k_audio_bank_t *bank);
@@ -324,6 +327,7 @@ bool sc3k_audio_bank_play_query_spatial_powered(sc3k_audio_bank_t *bank, sc3k_au
 void sc3k_audio_bank_update_ambient(sc3k_audio_bank_t *bank, sc3k_audio_mixer_t *mix, int zoom, bool underground, float city_density, float water_frac, float tree_frac, float traffic_frac, bool has_airport, uint8_t active_disaster_kind);
 void sc3k_audio_bank_get_ambient_names(const sc3k_audio_bank_t *bank, const char **out_a, const char **out_b);
 bool sc3k_audio_bank_play_building_query(sc3k_audio_bank_t *bank, sc3k_audio_mixer_t *mix, uint16_t occ_id, uint8_t zone_type, bool is_water);
+const char *sc3k_audio_bank_last_query_name(const sc3k_audio_bank_t *bank);
 size_t sc3k_audio_bank_track_count(const sc3k_audio_bank_t *bank);
 size_t sc3k_audio_bank_track_index(const sc3k_audio_bank_t *bank);
 const char *sc3k_audio_bank_track_name(const sc3k_audio_bank_t *bank, size_t idx);
@@ -851,6 +855,7 @@ bool sc3k_sim_ext_toggle_historical(sc3k_sim_ext_t *ext, uint16_t x, uint16_t y)
 bool sc3k_sim_ext_set_signpost(sc3k_sim_ext_t *ext, uint16_t x, uint16_t y, const char *text);
 bool sc3k_sim_ext_remove_signpost(sc3k_sim_ext_t *ext, uint16_t x, uint16_t y);
 void sc3k_sim_ext_setup_scenario(sc3k_sim_ext_t *ext, const char *path_or_name, uint16_t cur_month);
+void sc3k_sim_ext_setup_scenario_assets(sc3k_sim_ext_t *ext, const char *path_or_name, uint16_t cur_month, const sc3k_assets_t *assets);
 void sc3k_sim_ext_start_scenario_events(sc3k_sim_ext_t *ext, sc3k_city_state_t *city, sc3k_world_meta_t *meta);
 bool sc3k_sim_ext_resolve_petition(sc3k_sim_ext_t *ext, sc3k_world_meta_t *meta, bool approve);
 void sc3k_sim_ext_update_tutorial(sc3k_sim_ext_t *ext, const sc3k_city_state_t *city);

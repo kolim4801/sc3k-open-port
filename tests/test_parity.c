@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 
 extern void adainit(void);
@@ -189,8 +190,15 @@ static void parity_batch_one(void)
         CHECK(sc3k_sim_ext_apply_net_act(ext,city,meta,&info,NULL,&act));CHECK(!(ext->business_deals_mask&(1u<<i)));
         CHECK(sc3k_sim_ext_apply_net_act(ext,city,meta,&info,NULL,&act));CHECK(ext->business_deals_mask&(1u<<i));
     }
-    for(unsigned kind=SC3K_DISASTER_WHIRLPOOL;kind<=SC3K_DISASTER_LOCUSTS;kind++){
-        CHECK(sc3k_sim_ext_trigger_disaster(ext,city,meta,(sc3k_disaster_kind_t)kind,20,20));CHECK(active(kind)==1);
+    const struct { sc3k_disaster_kind_t kind; sc3k_sfx_id_t sfx; } disasters[] = {
+        {SC3K_DISASTER_WHIRLPOOL, SC3K_SFX_WHIRLPOOL},
+        {SC3K_DISASTER_SPACE_JUNK, SC3K_SFX_SPACE_JUNK},
+        {SC3K_DISASTER_LOCUSTS, SC3K_SFX_LOCUSTS}
+    };
+    for (size_t i = 0; i < sizeof disasters / sizeof disasters[0]; ++i) {
+        CHECK(sc3k_sim_ext_trigger_disaster(ext, city, meta, disasters[i].kind, 20, 20));
+        CHECK(active(disasters[i].kind) == 1);
+        CHECK(ext->last_sfx_kind == disasters[i].sfx);
     }
     uint16_t ttl[3];for(unsigned i=0;i<3;i++)ttl[i]=ext->disasters[i].ttl;
     tick();for(unsigned i=0;i<3;i++)CHECK(ext->disasters[i].active && ext->disasters[i].ttl==ttl[i]-1);
@@ -203,6 +211,9 @@ static void parity_batch_one(void)
         ext->historical_x[0]=64;n=sc3k_sim_ext_encode_snapshot(ext,snapshot,65536);CHECK(n && !sc3k_sim_ext_decode_snapshot(copy,snapshot,n,64));ext->historical_x[0]=12;
         ext->signposts[0].y=64;n=sc3k_sim_ext_encode_snapshot(ext,snapshot,65536);CHECK(n && !sc3k_sim_ext_decode_snapshot(copy,snapshot,n,64));}
     free(snapshot);free(copy);
+    reset();
+    CHECK(sc3k_sim_ext_trigger_disaster(ext, city, meta, SC3K_DISASTER_TOXIC_CLOUD, 20, 20));
+    CHECK(ext->last_sfx_kind == SC3K_SFX_TOXIC_CLOUD);
     reset();char msg[128];int64_t before=meta->players[0].treasury_simoleons;
     CHECK(sc3k_sim_ext_apply_cheat(ext,city,meta,"call cousin vinnie",msg,sizeof(msg)));CHECK(meta->players[0].treasury_simoleons==before+50000);
     CHECK(sc3k_sim_ext_apply_cheat(ext,city,meta,"zyxwvu",msg,sizeof(msg)));CHECK(ext->rewards_unlocked_mask==4095u);
@@ -297,10 +308,14 @@ static void save_roundtrip(void)
     sc3k_sim_ext_set_neighbor_deal(ext, 1, 2);
     sc3k_sim_ext_set_dept_funding(ext, 3, 73);
     CHECK(sc3k_sim_ext_place_dispatch(ext, 1, 10, 11));
-    CHECK(sc3k_sim_ext_trigger_disaster(ext, city, meta, SC3K_DISASTER_LOCUSTS, 10, 11));
+    const sc3k_disaster_kind_t disaster_kinds[] = {
+        SC3K_DISASTER_WHIRLPOOL, SC3K_DISASTER_SPACE_JUNK, SC3K_DISASTER_LOCUSTS
+    };
+    for (unsigned i = 0; i < sizeof(disaster_kinds) / sizeof(disaster_kinds[0]); ++i)
+        CHECK(sc3k_sim_ext_trigger_disaster(ext, city, meta, disaster_kinds[i], 10 + i, 11));
     ext->rewards_unlocked_mask = 5;
     const char *tmp = getenv("TMPDIR");
-    if (!tmp || !*tmp) tmp = "/tmp";
+    if (!tmp || !*tmp) tmp = access("/srv/storage/tmp", W_OK) == 0 ? "/srv/storage/tmp" : "/var/tmp";
     size_t len = strlen(tmp) + sizeof("/sc3k-parity-XXXXXX");
     char *dir = malloc(len);
     sc3k_sim_ext_t *loaded = malloc(sizeof(*loaded));
@@ -325,7 +340,15 @@ static void save_roundtrip(void)
         bool ok = saved && sc3k_load_sc3_city_ext(path, city, meta, &reloaded_info, loaded);
         CHECK(ok);
         if (ok) {
-            CHECK(loaded->disasters[0].active && loaded->disasters[0].kind == SC3K_DISASTER_LOCUSTS);
+            for (unsigned i = 0; i < sizeof(disaster_kinds) / sizeof(disaster_kinds[0]); ++i) {
+                const sc3k_disaster_node_t *actual = &loaded->disasters[i];
+                const sc3k_disaster_node_t *expected = &ext->disasters[i];
+                CHECK(actual->active && actual->kind == disaster_kinds[i]);
+                CHECK(actual->x == expected->x && actual->y == expected->y);
+                CHECK(actual->fx == expected->fx && actual->fy == expected->fy);
+                CHECK(actual->vx == expected->vx && actual->vy == expected->vy);
+                CHECK(actual->ttl == expected->ttl && actual->intensity == expected->intensity);
+            }
             CHECK(reloaded_info.valid);
             CHECK(reloaded_info.monthly_dept_expense == 1500);
             CHECK(memcmp(reloaded_info.dept_funding, base_fund, sizeof(base_fund)) == 0);
@@ -424,8 +447,93 @@ static void rendering(void)
     free(blank); free(fb);
 }
 
+static void renamed_retail_scenario(void)
+{
+    const char *data_dir = getenv("SC3K_DATA_DIR");
+    if (!data_dir || !*data_dir) data_dir = "/srv/storage/games/simcity-3000-unlimited";
+    char source[4096];
+    int source_len = snprintf(source, sizeof source, "%s/Cities/Scenarios/London Fires.SNR", data_dir);
+    if (source_len < 0 || (size_t)source_len >= sizeof source || access(source, F_OK) != 0) return;
+
+    const char *base = getenv("TMPDIR");
+    if (!base || !*base) base = access("/srv/storage/tmp", W_OK) == 0 ? "/srv/storage/tmp" : "/var/tmp";
+    char dir[4096], path[sizeof dir + sizeof "/renamed_scenario.snr"];
+    int n = snprintf(dir, sizeof dir, "%s/sc3k_scenario_XXXXXX", base);
+    bool made_dir = n >= 0 && (size_t)n < sizeof dir && mkdtemp(dir);
+    CHECK(made_dir);
+    if (!made_dir) return;
+    snprintf(path, sizeof path, "%s/renamed_scenario.snr", dir);
+
+    FILE *in = fopen(source, "rb");
+    FILE *out = in ? fopen(path, "wb") : NULL;
+    bool copied = in && out;
+    if (copied) {
+        uint8_t bytes[8192];
+        size_t count;
+        while ((count = fread(bytes, 1, sizeof bytes, in)) != 0) {
+            if (fwrite(bytes, 1, count, out) != count) {
+                copied = false;
+                break;
+            }
+        }
+        if (ferror(in)) copied = false;
+    }
+    const bool made_file = out != NULL;
+    if (out && fclose(out) != 0) copied = false;
+    if (in && fclose(in) != 0) copied = false;
+    CHECK(copied);
+
+    if (copied) {
+        sc3k_assets_t *assets = sc3k_assets_open(data_dir);
+        CHECK(assets != NULL);
+        if (assets) {
+            reset();
+            sc3k_sim_ext_setup_scenario_assets(ext, path, 0, assets);
+            CHECK(ext->scenario.active && ext->scenario.title[0] != '\0' &&
+                  ext->scenario.require_no_fires && ext->scenario.target_pop == 200000 &&
+                  ext->scenario.target_treasury == 5000);
+            sc3k_sim_ext_start_scenario_events(ext, city, meta);
+            CHECK(active(SC3K_DISASTER_FIRE) == 1);
+            sc3k_assets_close(assets);
+        }
+    }
+    if (made_file) CHECK(unlink(path) == 0);
+    CHECK(rmdir(dir) == 0);
+}
+
 static void scenario_petition_tutorial_and_tod(void)
 {
+    const struct {
+        const char *title;
+        bool tutorial, no_fires;
+        int64_t population, treasury;
+        uint8_t max_crime;
+        sc3k_disaster_kind_t disaster;
+    } title_cases[] = {
+        {"London Fires", false, true, 200000, 5000, 0, SC3K_DISASTER_FIRE},
+        {"london fires", false, true, 200000, 5000, 0, SC3K_DISASTER_FIRE},
+        {"Lord of the Locusts", false, false, 50000, 15000, 0, SC3K_DISASTER_LOCUSTS},
+        {"Criminalville", false, false, 0, 10000, 40, SC3K_DISASTER_RIOT},
+        {"Rags To Riches", false, false, 0, 100000, 0, SC3K_DISASTER_NONE},
+        {"Tutorial on Getting Started", true, false, 0, 0, 0, SC3K_DISASTER_NONE},
+        {"Tutorial on Transportation", true, false, 0, 0, 0, SC3K_DISASTER_NONE}
+    };
+    for (size_t i = 0; i < sizeof title_cases / sizeof title_cases[0]; ++i) {
+        reset();
+        sc3k_sim_ext_setup_scenario(ext, title_cases[i].title, 0);
+        CHECK(ext->scenario.active && !strcasecmp(ext->scenario.title, title_cases[i].title));
+        CHECK(ext->tutorial_active == title_cases[i].tutorial && ext->tutorial_mask == 0);
+        CHECK(ext->scenario.require_no_fires == title_cases[i].no_fires);
+        CHECK(ext->scenario.target_pop == title_cases[i].population &&
+              ext->scenario.target_treasury == title_cases[i].treasury &&
+              ext->scenario.max_avg_crime == title_cases[i].max_crime);
+        if (title_cases[i].disaster != SC3K_DISASTER_NONE) {
+            sc3k_sim_ext_start_scenario_events(ext, city, meta);
+            CHECK(active(title_cases[i].disaster) == 1);
+        }
+    }
+    renamed_retail_scenario();
+
     reset();
     sc3k_sim_ext_setup_scenario(ext, "London Fires.SNR", 0);
     sc3k_sim_ext_start_scenario_events(ext, city, meta);

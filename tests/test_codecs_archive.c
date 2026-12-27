@@ -1,8 +1,10 @@
 #include "sc3k_internal.h"
 
+#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -100,7 +102,7 @@ static bool test_audio_bank_and_wav(const char *data_dir)
         AUDIO_CHECK(pcm[i * 2] == (int)i * 300 && pcm[i * 2 + 1] == -(int)i * 300);
     free(pcm); pcm = NULL;
     const char *tmp = getenv("TMPDIR");
-    if (!tmp || !*tmp) tmp = "/tmp";
+    if (!tmp || !*tmp) tmp = access("/srv/storage/tmp", W_OK) == 0 ? "/srv/storage/tmp" : "/var/tmp";
     int n = snprintf(dir, sizeof dir, "%s/sc3k_audio_XXXXXX", tmp);
     AUDIO_CHECK(n >= 0 && (size_t)n < sizeof dir && mkdtemp(dir));
     made_dir = true;
@@ -160,6 +162,72 @@ cleanup:
     return ok;
 }
 
+static bool resolve_rel_ci(const char *base_dir, const char *rel_path, char *out, size_t cap)
+{
+    int n = snprintf(out, cap, "%s", base_dir);
+    if (n < 0 || (size_t)n >= cap) return false;
+    while (*rel_path) {
+        while (*rel_path == '/') ++rel_path;
+        if (!*rel_path) break;
+        const char *end = strchr(rel_path, '/');
+        size_t len = end ? (size_t)(end - rel_path) : strlen(rel_path);
+        if (len >= 256) return false;
+        char component[256];
+        memcpy(component, rel_path, len); component[len] = '\0';
+        DIR *dir = opendir(out);
+        if (!dir) return false;
+        struct dirent *entry;
+        bool found = false;
+        while ((entry = readdir(dir))) {
+            if (!strcasecmp(entry->d_name, component)) {
+                size_t used = strlen(out), name_len = strlen(entry->d_name);
+                if (used + 1 + name_len < cap) {
+                    out[used] = '/';
+                    memcpy(out + used + 1, entry->d_name, name_len + 1);
+                    found = true;
+                }
+                break;
+            }
+        }
+        closedir(dir);
+        if (!found) return false;
+        rel_path += len;
+    }
+    return true;
+}
+
+static bool has_rel_ci(const char *base_dir, const char *rel_path)
+{
+    char path[4096];
+    return resolve_rel_ci(base_dir, rel_path, path, sizeof path);
+}
+
+static size_t count_music_xa_files(const char *data_dir)
+{
+    char path[1024];
+    if (!resolve_rel_ci(data_dir, "Apps/Res/Sound/MUSIC", path, sizeof path)) return 0;
+    DIR *dir = opendir(path);
+    if (!dir) return 0;
+    size_t count = 0;
+    struct dirent *entry;
+    while (count < 64 && (entry = readdir(dir))) {
+        size_t len = strlen(entry->d_name);
+        char full[1024];
+        int n = snprintf(full, sizeof full, "%s/%s", path, entry->d_name);
+        if (len >= 3 && len < 64 && !strcasecmp(entry->d_name + len - 3, ".xa") &&
+            n >= 0 && (size_t)n < sizeof full) ++count;
+    }
+    closedir(dir);
+    return count;
+}
+
+static bool has_sfx_file(const char *data_dir, const char *rel_path)
+{
+    char path[4096];
+    int n = snprintf(path, sizeof path, "Apps/Res/Sound/Sfx/%s", rel_path);
+    return n >= 0 && (size_t)n < sizeof path && has_rel_ci(data_dir, path);
+}
+
 static bool test_audio_v2(const char *data_dir)
 {
     int16_t loud[16], out[512 * 2];
@@ -180,32 +248,99 @@ static bool test_audio_v2(const char *data_dir)
         AUDIO_V2_CHECK(out[i] >= -limit && out[i] <= limit && out[i] > 24576);
 
     bank = sc3k_audio_bank_open(data_dir);
-    if (!bank || sc3k_audio_bank_track_count(bank) < 2) goto cleanup;
-    AUDIO_V2_CHECK(sc3k_audio_bank_jukebox_select(bank, &mix, 0));
-    sc3k_audio_mixer_render(&mix, out, 32);
-    AUDIO_V2_CHECK(sc3k_audio_bank_jukebox_select(bank, &mix, 1));
-    AUDIO_V2_CHECK(mix.prev_music != NULL && mix.fade_len > 0);
-    for (size_t frames = 0; frames < 27000 && mix.prev_music; ) {
-        size_t chunk = 27000 - frames < 512 ? 27000 - frames : 512;
-        sc3k_audio_mixer_render(&mix, out, chunk);
-        frames += chunk;
+    const size_t track_count = sc3k_audio_bank_track_count(bank);
+    size_t expected_tracks = count_music_xa_files(data_dir);
+    AUDIO_V2_CHECK(track_count == expected_tracks);
+    if (!bank) goto cleanup;
+    if (track_count >= 2) {
+        for (size_t i = 1; i < track_count; ++i) {
+            a = sc3k_audio_bank_track_name(bank, i - 1);
+            b = sc3k_audio_bank_track_name(bank, i);
+            AUDIO_V2_CHECK(a && b && strcmp(a, b) < 0);
+        }
+        AUDIO_V2_CHECK(sc3k_audio_bank_jukebox_select(bank, &mix, 0));
+        sc3k_audio_mixer_render(&mix, out, 32);
+        AUDIO_V2_CHECK(sc3k_audio_bank_jukebox_select(bank, &mix, 1));
+        AUDIO_V2_CHECK(mix.prev_music != NULL && mix.fade_len > 0);
+        for (size_t frames = 0; frames < 27000 && mix.prev_music; ) {
+            size_t chunk = 27000 - frames < 512 ? 27000 - frames : 512;
+            sc3k_audio_mixer_render(&mix, out, chunk);
+            frames += chunk;
+        }
+        AUDIO_V2_CHECK(mix.prev_music == NULL);
+        sc3k_audio_bank_jukebox_tick(bank, &mix);
     }
-    AUDIO_V2_CHECK(mix.prev_music == NULL);
-    sc3k_audio_bank_jukebox_tick(bank, &mix);
-    sc3k_audio_bank_update_ambient(bank, &mix, 1, false, 0.1f, 0.5f, 0.1f, 0.0f, false, 0);
-    sc3k_audio_bank_get_ambient_names(bank, &a, &b);
-    AUDIO_V2_CHECK(a != NULL && b != NULL);
-    sc3k_audio_bank_update_ambient(bank, &mix, 1, true, 0.1f, 0.5f, 0.1f, 0.0f, false, 0);
-    sc3k_audio_bank_get_ambient_names(bank, &a, &b);
-    AUDIO_V2_CHECK(a != NULL);
-    sc3k_audio_mixer_render(&mix, out, 64);
-    sc3k_audio_bank_set_fixed_clock(bank, true, 1000);
-    AUDIO_V2_CHECK(sc3k_audio_bank_play_sfx_at(bank, &mix, SC3K_SFX_BULLDOZE, -0.5f, 0.8f));
-    sc3k_audio_bank_set_fixed_clock(bank, true, 1010);
-    AUDIO_V2_CHECK(!sc3k_audio_bank_play_sfx_at(bank, &mix, SC3K_SFX_BULLDOZE, -0.5f, 0.8f));
-    sc3k_audio_bank_set_fixed_clock(bank, true, 1070);
-    AUDIO_V2_CHECK(sc3k_audio_bank_play_sfx_at(bank, &mix, SC3K_SFX_BULLDOZE, -0.5f, 0.8f));
-    sc3k_audio_bank_set_fixed_clock(bank, false, 0);
+    if (!has_rel_ci(data_dir, "Apps/Res/Sound/Sfx")) goto cleanup;
+    if (has_rel_ci(data_dir, "Apps/Res/Sound/Sfx/Ambient")) {
+        sc3k_audio_bank_update_ambient(bank, &mix, 1, false, 0.1f, 0.5f, 0.1f, 0.0f, false, 0);
+        sc3k_audio_bank_get_ambient_names(bank, &a, &b);
+        AUDIO_V2_CHECK(a != NULL && b != NULL);
+        sc3k_audio_bank_update_ambient(bank, &mix, 1, true, 0.1f, 0.5f, 0.1f, 0.0f, false, 0);
+        sc3k_audio_bank_get_ambient_names(bank, &a, &b);
+        AUDIO_V2_CHECK(a != NULL);
+        sc3k_audio_mixer_render(&mix, out, 64);
+    }
+    if (has_sfx_file(data_dir, "interface/Bulldoze.xa")) {
+        sc3k_audio_bank_set_fixed_clock(bank, true, 1000);
+        AUDIO_V2_CHECK(sc3k_audio_bank_play_sfx_at(bank, &mix, SC3K_SFX_BULLDOZE, -0.5f, 0.8f));
+        sc3k_audio_bank_set_fixed_clock(bank, true, 1010);
+        AUDIO_V2_CHECK(!sc3k_audio_bank_play_sfx_at(bank, &mix, SC3K_SFX_BULLDOZE, -0.5f, 0.8f));
+        sc3k_audio_bank_set_fixed_clock(bank, true, 1070);
+        AUDIO_V2_CHECK(sc3k_audio_bank_play_sfx_at(bank, &mix, SC3K_SFX_BULLDOZE, -0.5f, 0.8f));
+        sc3k_audio_bank_set_fixed_clock(bank, false, 0);
+    }
+
+    const sc3k_sfx_id_t disaster_sfx[] = {
+        SC3K_SFX_TORNADO, SC3K_SFX_WHIRLPOOL, SC3K_SFX_SPACE_JUNK,
+        SC3K_SFX_LOCUSTS, SC3K_SFX_TOXIC_CLOUD
+    };
+    const char *disaster_files[][3] = {
+        {"disasters/Trnado.WAV", "disasters/WhirLoop.wav", NULL},
+        {"disasters/WhirLoop.wav", "disasters/WhirDst1.XA", "disasters/Trnado.WAV"},
+        {"disasters/SpJunk.wav", "disasters/SphitBg1.XA", "disasters/Nukeboom.xa"},
+        {"disasters/LocustSw.wav", "disasters/LocustBy.XA", "disasters/Riot.WAV"},
+        {"disasters/ToxCloud.wav", "disasters/TXICLOUD.XA", "interface/WRNSIREN.XA"}
+    };
+    for (size_t i = 0; i < sizeof disaster_sfx / sizeof disaster_sfx[0]; ++i)
+        for (size_t j = 0; j < 3 && disaster_files[i][j]; ++j)
+            if (has_sfx_file(data_dir, disaster_files[i][j])) {
+                AUDIO_V2_CHECK(sc3k_audio_bank_play_sfx_at(bank, &mix, disaster_sfx[i], -0.5f, 0.8f));
+                break;
+            }
+
+    const struct { sc3k_disaster_kind_t kind; const char *file; } disaster_ambient[] = {
+        {SC3K_DISASTER_TORNADO, "WhirDst1.XA"}, {SC3K_DISASTER_RIOT, "RIOT.XA"},
+        {SC3K_DISASTER_TOXIC_CLOUD, "TXICLOUD.XA"}, {SC3K_DISASTER_LOCUSTS, "LocustBy.XA"}
+    };
+    for (size_t i = 0; i < sizeof disaster_ambient / sizeof disaster_ambient[0]; ++i) {
+        /* Allow the previous slot to fade out before checking the new stream. */
+        for (unsigned update = 0; update < 16; ++update)
+            sc3k_audio_bank_update_ambient(bank, &mix, 1, false, 0.1f, 0.5f, 0.1f, 0.0f,
+                                           false, disaster_ambient[i].kind);
+        sc3k_audio_bank_get_ambient_names(bank, &a, &b);
+        char path[256];
+        snprintf(path, sizeof path, "disasters/%s", disaster_ambient[i].file);
+        if (has_sfx_file(data_dir, path))
+            AUDIO_V2_CHECK(b && mix.amb_stream[1] && strstr(b, disaster_ambient[i].file));
+    }
+
+    if (has_sfx_file(data_dir, "buildings/INDGEN.XA") || has_sfx_file(data_dir, "interface/BLDPLOP.XA"))
+        AUDIO_V2_CHECK(sc3k_audio_bank_play_query_spatial_powered(bank, &mix, 0x0070, 3,
+                                                                false, true, 0.25f, 0.8f));
+    if (has_sfx_file(data_dir, "buildings/INDGEN.XA"))
+        AUDIO_V2_CHECK(!strcmp(sc3k_audio_bank_last_query_name(bank), "buildings/INDGEN.XA"));
+    const uint16_t query_occupants[] = {0x00d1, 0x00d2, 0x00d6, 0x00d8, 0x00d9, 0x2700};
+    const char *query_names[] = {"buildings/GYSER.XA", "buildings/CAMPUS.XA", "buildings/MAYOR.XA",
+                                 "buildings/ARTCNTR.XA", "buildings/GOLF.XA", "buildings/LANDMRK.XA"};
+    for (size_t i = 0; i < sizeof query_occupants / sizeof query_occupants[0]; ++i) {
+        if (has_sfx_file(data_dir, query_names[i]) ||
+            (query_occupants[i] == 0x00d2 && has_sfx_file(data_dir, "buildings/COLLEGE.XA")) ||
+            has_sfx_file(data_dir, "interface/BLDPLOP.XA"))
+            AUDIO_V2_CHECK(sc3k_audio_bank_play_query_spatial_powered(bank, &mix, query_occupants[i], 0,
+                                                                    false, true, 0.25f, 0.8f));
+        if (has_sfx_file(data_dir, query_names[i]))
+            AUDIO_V2_CHECK(!strcmp(sc3k_audio_bank_last_query_name(bank), query_names[i]));
+    }
 cleanup:
     sc3k_audio_bank_close(bank);
 #undef AUDIO_V2_CHECK
@@ -234,7 +369,7 @@ static bool round2_city(bool partial, bool *loaded, sc3k_city_info_t *info)
     memcpy(file + p, save + (size & ~(size_t)3), size & 3); p += size & 3;
     PUT32(20, p - 68); PUT32(36, p); PUT32(40, 44); PUT32(p + 36, 200); p += 44;
 #undef PUT32
-    const char *dir = getenv("TMPDIR"); if (!dir || !*dir) dir = "/tmp";
+    const char *dir = getenv("TMPDIR"); if (!dir || !*dir) dir = access("/srv/storage/tmp", W_OK) == 0 ? "/srv/storage/tmp" : "/var/tmp";
     char tmpdir[4096]; int n = snprintf(tmpdir, sizeof tmpdir, "%s/sc3k_round2_XXXXXX", dir);
     if (n < 0 || (size_t)n >= sizeof tmpdir || !mkdtemp(tmpdir)) return false;
     char path[sizeof tmpdir + sizeof "/city.sc3"];
@@ -287,30 +422,38 @@ static bool test_round1_malformed_inputs(void)
     CHECK(matches);
 
     const struct {
-        uint8_t bytes[44];
+        uint8_t bytes[64];
         size_t len;
         bool expected_open;
+        size_t expected_entries;
     } archives[] = {
         { /* Zero-sized entry at offset zero, followed by a terminator. */
             {0xd7, 0x81, 0xc3, 0x80,
              1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0},
-            44, true
+            44, true, 1
+        },
+        { /* Tombstone, then a valid entry and a zero terminator. */
+            {0xd7, 0x81, 0xc3, 0x80,
+             0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+             0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+             1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0},
+            64, true, 1
         },
         { /* Second entry starts at 24 and its payload overlaps it by one byte. */
             {0xd7, 0x81, 0xc3, 0x80,
              1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
              4, 0, 0, 0, 5, 0, 0, 0, 6, 0, 0, 0, 43, 0, 0, 0, 1, 0, 0, 0},
-            44, false
+            44, false, 0
         },
         { /* Magic followed by only 19 of the 20 directory entry bytes. */
             {0xd7, 0x81, 0xc3, 0x80,
              1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 24, 0, 0, 0, 1, 0, 0},
-            23, false
+            23, false, 0
         }
     };
     for (size_t i = 0; i < sizeof archives / sizeof archives[0]; ++i) {
         const char *tmp_dir = getenv("TMPDIR");
-        if (!tmp_dir || !*tmp_dir) tmp_dir = "/tmp";
+        if (!tmp_dir || !*tmp_dir) tmp_dir = access("/srv/storage/tmp", W_OK) == 0 ? "/srv/storage/tmp" : "/var/tmp";
         char path[4096];
         const int path_len = snprintf(path, sizeof path, "%s/sc3k_round1_ixf_XXXXXX", tmp_dir);
         CHECK(path_len >= 0 && (size_t)path_len < sizeof path);
@@ -320,12 +463,12 @@ static bool test_round1_malformed_inputs(void)
         const bool closed = close(fd) == 0;
         sc3k_archive_t archive = {0};
         const bool opened = written && closed && sc3k_archive_open(&archive, path);
-        const bool index_ok = opened
-            ? archive.entry_count == 1 && archive.entries &&
+        const bool index_ok = archive.entry_count == archives[i].expected_entries && (opened
+            ? archive.entries &&
               archive.entries[0].type_id == 1 && archive.entries[0].instance_id == 2 &&
               archive.entries[0].group_id == 3 && archive.entries[0].offset == 0 &&
               archive.entries[0].size == 0
-            : !archive.mapping && !archive.mapping_size && !archive.entries && !archive.entry_count;
+            : !archive.mapping && !archive.mapping_size && !archive.entries);
         sc3k_archive_close(&archive);
         const bool removed = unlink(path) == 0;
         CHECK(written && closed && removed);
@@ -400,7 +543,7 @@ static bool test_custom_bld_roundtrip(sc3k_assets_t *assets, sc3k_city_state_t *
     bool ok = false, made_dir = false;
     char dir[4096], path[4128] = {0}, filename[48];
     const char *base = getenv("TMPDIR");
-    if (!base || !*base) base = "/tmp";
+    if (!base || !*base) base = access("/srv/storage/tmp", W_OK) == 0 ? "/srv/storage/tmp" : "/var/tmp";
     sc3k_city_info_t info = {0}, info2 = {0};
     sc3k_world_meta_t *meta2 = malloc(sizeof(*meta2));
     sc3k_sim_ext_t ext, ext2;
@@ -482,6 +625,57 @@ static bool test_custom_bld_roundtrip(sc3k_assets_t *assets, sc3k_city_state_t *
         CUSTOM_CHECK(s2->building_id[12][12] == 0 && s2->building_id[13][12] == 1);
         break;
     }
+
+    /* A flat city isolates retail export from terrain and adjacent lots. */
+    memset(s1, 0, sizeof *s1);
+    uint8_t tx, tz, retail_tx, retail_tz;
+    sc3k_assets_get_occupant_footprint(assets, occ, &tx, &tz);
+    CUSTOM_CHECK(tx >= 1 && tx <= 4 && tz >= 1 && tz <= 4);
+    s1->building_id[5][5] = occ;
+    for (unsigned dz = 0; dz < tz; ++dz)
+        for (unsigned dx = 0; dx < tx; ++dx)
+            if (dx || dz) s1->zone_type[5 + dz][5 + dx] = SC3K_ZONE_FOOTPRINT;
+
+    sc3k_sim_ext_t empty_ext;
+    sc3k_sim_ext_init(&empty_ext, 1, 2000);
+    CUSTOM_CHECK(empty_ext.custom_bld_ref_count == 0);
+    CUSTOM_CHECK(sc3k_save_sc3_city_ext_assets(path, s1, meta, &info, &empty_ext, assets));
+    CUSTOM_CHECK(sc3k_load_sc3_city_ext(path, s2, meta2, &info2, &ext2));
+    CUSTOM_CHECK(ext2.custom_bld_ref_count == 1 && ext2.custom_bld_refs[0].occ_id == occ &&
+                 strcmp(ext2.custom_bld_refs[0].filename, filename) == 0);
+    CUSTOM_CHECK(s2->building_id[5][5] == occ);
+    sc3k_sim_ext_remap_custom_blds(&ext2, s2, assets);
+    CUSTOM_CHECK(s2->building_id[5][5] == occ);
+
+    CUSTOM_CHECK(unlink(path) == 0);
+    CUSTOM_CHECK(!sc3k_save_sc3_city_retail_compat(path, s1, meta, &info));
+    CUSTOM_CHECK(access(path, F_OK) != 0);
+    for (size_t i = 0; i < sc3k_assets_custom_bld_count(assets); ++i) {
+        uint16_t candidate_occ;
+        CUSTOM_CHECK(sc3k_assets_custom_bld_info(assets, i, &candidate_occ, NULL, 0, NULL, 0));
+        uint16_t fallback = sc3k_assets_custom_bld_retail_fallback(assets, candidate_occ);
+        if (!fallback) continue;
+        CUSTOM_CHECK(fallback < SC3K_CUSTOM_BLD_BASE);
+        memset(s1, 0, sizeof *s1);
+        sc3k_assets_get_occupant_footprint(assets, candidate_occ, &tx, &tz);
+        CUSTOM_CHECK(tx >= 1 && tx <= 4 && tz >= 1 && tz <= 4);
+        s1->building_id[5][5] = candidate_occ;
+        for (unsigned dz = 0; dz < tz; ++dz)
+            for (unsigned dx = 0; dx < tx; ++dx)
+                if (dx || dz) s1->zone_type[5 + dz][5 + dx] = SC3K_ZONE_FOOTPRINT;
+        CUSTOM_CHECK(sc3k_save_sc3_city_retail_compat_assets(path, s1, meta, &info, assets));
+        CUSTOM_CHECK(sc3k_load_sc3_city_ext(path, s2, meta2, &info2, &ext2));
+        CUSTOM_CHECK(s2->building_id[5][5] == fallback && !ext2.txes_loaded);
+        sc3k_assets_get_occupant_footprint(assets, s2->building_id[5][5], &retail_tx, &retail_tz);
+        CUSTOM_CHECK(retail_tx == tx && retail_tz == tz);
+        for (unsigned dz = 0; dz <= tz; ++dz)
+            for (unsigned dx = 0; dx <= tx; ++dx)
+                if (dx || dz)
+                    CUSTOM_CHECK((s2->zone_type[5 + dz][5 + dx] == SC3K_ZONE_FOOTPRINT) ==
+                                 (dx < tx && dz < tz));
+        break;
+    }
+
     ok = true;
 cleanup:
     if (path[0] && unlink(path) != 0 && access(path, F_OK) == 0) ok = false;
@@ -506,6 +700,21 @@ static bool test_assets(sc3k_assets_t *assets, const char *data_dir)
     sc3k_archive_t archive = {0};
     bool found = false;
 
+    static const char *const tombstone_archives[] = {
+        "Frankfurfest.IXF", "Criminalville.IXF", "LordOfTheLocust.IXF",
+        "TransportationTutorial.IXF", "SC3MBEStringsBuildings.IXF"
+    };
+    for (size_t i = 0; i < sizeof tombstone_archives / sizeof tombstone_archives[0]; ++i) {
+        int n = snprintf(path, sizeof path, "%s/Apps/Res/Text/ENGLISH/%s", data_dir,
+                         tombstone_archives[i]);
+        CHECK(n >= 0 && (size_t)n < sizeof path);
+        if (access(path, R_OK) != 0) continue;
+        CHECK(sc3k_archive_open(&archive, path));
+        const size_t entry_count = archive.entry_count;
+        sc3k_archive_close(&archive);
+        CHECK(entry_count > 0);
+    }
+
     char name[256], author[256];
     uint16_t occ;
     CHECK(sc3k_assets_get_building_name(assets, 0x0090, name, sizeof name));
@@ -515,13 +724,24 @@ static bool test_assets(sc3k_assets_t *assets, const char *data_dir)
     const sc3k_sprite_t *portrait = sc3k_assets_get_sprite_tgi(assets, 0x52db60a0u, 0x62b9da24u, 0x00000101u);
     CHECK(portrait && portrait->rgba && portrait->width >= 4 && portrait->height > 0);
     if (sc3k_assets_custom_bld_count(assets) > 0) {
+        size_t fallback_count = 0;
         for (size_t i = 0; i < sc3k_assets_custom_bld_count(assets); ++i) {
             uint16_t b_occ;
-            uint8_t tx, tz;
+            uint8_t tx, tz, retail_tx, retail_tz;
             CHECK(sc3k_assets_custom_bld_info(assets, i, &b_occ, NULL, 0, NULL, 0));
             sc3k_assets_get_occupant_footprint(assets, b_occ, &tx, &tz);
             CHECK(tx >= 1 && tx <= 4 && tz == tx);
+            for (uint8_t z = 0; z < 5; ++z)
+                CHECK(valid_sprite(sc3k_assets_get_occupant_sprite(assets, b_occ, z, 0)));
+            const uint16_t fallback = sc3k_assets_custom_bld_retail_fallback(assets, b_occ);
+            if (fallback != 0) {
+                CHECK(fallback < SC3K_CUSTOM_BLD_BASE);
+                sc3k_assets_get_occupant_footprint(assets, fallback, &retail_tx, &retail_tz);
+                CHECK(retail_tx == tx && retail_tz == tz);
+                ++fallback_count;
+            }
         }
+        CHECK(fallback_count > 0);
         static const struct { const char *filename; uint8_t size; } known[] = {
             {"tutorial house.bld", 1}, {"dupont house.bld", 2},
             {"maxis towers.bld", 3}, {"longview park.bld", 4}
@@ -529,9 +749,13 @@ static bool test_assets(sc3k_assets_t *assets, const char *data_dir)
         for (size_t i = 0; i < sizeof known / sizeof known[0]; ++i) {
             uint16_t b_occ = sc3k_assets_find_custom_bld_by_filename(assets, known[i].filename);
             if (b_occ) {
-                uint8_t tx, tz;
+                uint8_t tx, tz, retail_tx, retail_tz;
                 sc3k_assets_get_occupant_footprint(assets, b_occ, &tx, &tz);
                 CHECK(tx == known[i].size && tz == known[i].size);
+                const uint16_t fallback = sc3k_assets_custom_bld_retail_fallback(assets, b_occ);
+                CHECK(fallback > 0 && fallback < SC3K_CUSTOM_BLD_BASE);
+                sc3k_assets_get_occupant_footprint(assets, fallback, &retail_tx, &retail_tz);
+                CHECK(retail_tx == tx && retail_tz == tz);
             }
         }
         CHECK(sc3k_assets_custom_bld_info(assets, 0, &occ, name, sizeof name, author, sizeof author));
@@ -633,7 +857,8 @@ static bool test_cities(const char *data_dir, sc3k_city_state_t *state, sc3k_wor
 }
 
 static bool test_city_info_and_economy(const char *data_dir, sc3k_city_state_t *state,
-                                       sc3k_city_state_t *state2, sc3k_world_meta_t *meta)
+                                       sc3k_city_state_t *state2, sc3k_world_meta_t *meta,
+                                       const sc3k_assets_t *assets)
 {
     char num_buf[64];
     sc3k_format_i64_commas(0, num_buf, sizeof num_buf);
@@ -921,7 +1146,7 @@ static bool test_city_info_and_economy(const char *data_dir, sc3k_city_state_t *
     CHECK(snprintf(path, sizeof path, "%s/Cities/London, England.sc3", data_dir) < (int)sizeof path);
     CHECK(sc3k_load_sc3_city_info(path, state, meta, &info) && info.valid);
     CHECK(info.monthly_other_expense == 3148 && info.monthly_non_tax_income == 1116);
-    CHECK(info.initial_ytd_cashflow == -4053);
+    CHECK(info.initial_ytd_cashflow == -5718);
     CHECK(snprintf(path, sizeof path, "%s/Cities/Berlin, Germany.sc3", data_dir) < (int)sizeof path);
     CHECK(sc3k_load_sc3_city_info(path, state, meta, &info) && info.valid);
     CHECK(meta->players[0].treasury_simoleons == 117006 && sc3k_sim_get_classic_ytd_c(meta) == 257);
@@ -976,6 +1201,78 @@ static bool test_city_info_and_economy(const char *data_dir, sc3k_city_state_t *
         back = previous;
     }
     CHECK(meta->players[0].demand_res < -30 && sc3k_display_population(&info, front, meta) < 794278);
+
+    sc3k_sim_ext_t ext;
+    CHECK(snprintf(path, sizeof path, "%s/Cities/Berlin, Germany.sc3", data_dir) < (int)sizeof path);
+    CHECK(sc3k_load_sc3_city_ext(path, state, meta, &info, &ext) && info.valid);
+    const struct { unsigned tick; int64_t min_treasury, max_treasury; } year_ends[] = {
+        {326, 117500, 119500}, {691, 118000, 120500}, {1056, 119000, 121500}
+    };
+    int64_t treasury[3];
+    size_t year = 0;
+    uint64_t census20[3] = {0};
+    front = state;
+    back = state2;
+    for (unsigned tick = 1; tick <= 1056; ++tick) {
+        sc3k_sim_step_tick(front, back, meta);
+        sc3k_city_state_t *previous = front;
+        front = back;
+        back = previous;
+        sc3k_sim_ext_step_tick(&ext, front, meta, &info, assets, 0);
+
+        if (tick == 1) {
+            size_t rci = 0;
+            for (unsigned z = 0; z < meta->active_map_size; ++z)
+                for (unsigned x = 0; x < meta->active_map_size; ++x) {
+                    uint8_t zone = front->zone_type[z][x];
+                    rci += zone >= 1 && zone <= 3 && front->building_id[z][x] >= 0x0010u;
+                }
+            CHECK(rci >= 10200 && meta->players[0].treasury_simoleons == 117006);
+        } else if (tick == 20 || tick == 21) {
+            uint64_t census[3];
+            sc3k_calc_zone_census(front, meta, &census[0], &census[1], &census[2]);
+            CHECK(ext.last_month_done && ext.last_month == meta->current_month_index);
+            if (tick == 20) {
+                CHECK(meta->current_month_index == 1);
+                memcpy(census20, census, sizeof census20);
+            } else {
+                /* Allow ordinary daily growth and decay, within 1% per zone. */
+                for (size_t z = 0; z < 3; ++z) {
+                    uint64_t delta = census[z] > census20[z]
+                        ? census[z] - census20[z] : census20[z] - census[z];
+                    CHECK(census20[z] > 0 && delta <= census20[z] / 100);
+                }
+            }
+        }
+        if (year < sizeof year_ends / sizeof year_ends[0] && tick == year_ends[year].tick) {
+            treasury[year] = meta->players[0].treasury_simoleons;
+            CHECK(meta->current_tick == tick && sc3k_sim_get_classic_ytd_c(meta) == 0);
+            CHECK(treasury[year] >= year_ends[year].min_treasury &&
+                  treasury[year] <= year_ends[year].max_treasury);
+            ++year;
+        }
+    }
+    CHECK(year == sizeof year_ends / sizeof year_ends[0]);
+    CHECK(treasury[2] - treasury[1] > treasury[1] - treasury[0]);
+
+    CHECK(snprintf(path, sizeof path, "%s/Cities/Moscow, Russia.sc3", data_dir) < (int)sizeof path);
+    CHECK(sc3k_load_sc3_city_ext(path, state, meta, &info, &ext) && info.valid);
+    sc3k_sim_step_tick(state, state2, meta);
+    sc3k_sim_ext_step_tick(&ext, state2, meta, &info, assets, 0);
+    CHECK(!ext.power_brownout && ext.power_capacity > ext.power_demand);
+
+    CHECK(snprintf(path, sizeof path, "%s/Cities/Farmsville.sc3", data_dir) < (int)sizeof path);
+    CHECK(sc3k_load_sc3_city_ext(path, state, meta, &info, &ext) && info.valid);
+    front = state;
+    back = state2;
+    for (unsigned tick = 0; tick < 60; ++tick) {
+        sc3k_sim_step_tick(front, back, meta);
+        sc3k_city_state_t *previous = front;
+        front = back;
+        back = previous;
+        sc3k_sim_ext_step_tick(&ext, front, meta, &info, assets, 0);
+    }
+    CHECK(sc3k_display_population(&info, front, meta) >= 35000);
     return true;
 }
 
@@ -1021,7 +1318,7 @@ static bool test_save_and_new_city(const char *data_dir, sc3k_city_state_t *stat
     bool ok = false, made_dir = false;
     sc3k_city_catalog_t cat = {0};
     const char *base = getenv("TMPDIR");
-    if (!base || !*base) base = "/tmp";
+    if (!base || !*base) base = access("/srv/storage/tmp", W_OK) == 0 ? "/srv/storage/tmp" : "/var/tmp";
     char tmp_dir[4096], path[sizeof tmp_dir + 32], retail[4096];
     path[0] = '\0';
 #define SAVE_CHECK(expr) do { if (!(expr)) { \
@@ -1177,7 +1474,7 @@ static bool test_retail_compat_save(sc3k_city_state_t *s1, sc3k_city_state_t *s2
     meta->players[0].demand_com = -25;
     meta->players[0].demand_ind = 80;
     meta->players[0].treasury_simoleons = 12345;
-    if (!base || !*base) base = "/tmp";
+    if (!base || !*base) base = access("/srv/storage/tmp", W_OK) == 0 ? "/srv/storage/tmp" : "/var/tmp";
     int n = snprintf(dir, sizeof dir, "%s/sc3k_retail_XXXXXX", base);
     RETAIL_CHECK(n >= 0 && (size_t)n < sizeof dir && mkdtemp(dir));
     made_dir = true;
@@ -1277,7 +1574,7 @@ int main(int argc, char **argv)
             passed = false;
         } else {
             passed = test_assets(assets, data_dir) && test_custom_bld_roundtrip(assets, state, state2, meta) && test_cities(data_dir, state, meta) &&
-                     test_city_info_and_economy(data_dir, state, state2, meta);
+                     test_city_info_and_economy(data_dir, state, state2, meta, assets);
         }
     } else if (passed) {
         fprintf(stderr, "Skipping real data tests: %s/Apps/Res unavailable\n", data_dir);

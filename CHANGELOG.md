@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.0.1
+
+- **Classic simulation parity.** Fixed ping-pong dirty-chunk desynchronization between Ada and the C sidecar in `SC3K.Bridge.Sim_Step_Tick`. Preserved loaded `.sc3` land values in Classic budget mode and corrected the 24-byte shift in neighbor-deal expense offsets (`+404` YTD and `+428` monthly). Suppressed spurious day-1 monthly passes in loaded and new cities, and limited monthly auto-consolidation to newly grown placeholder lots (`0x0010`–`0x0013`). Added retail SC3KU power plant capacities, eliminating false brownouts such as Moscow's. Calibrated Classic negative-demand decay and regrowth at the neutral 7% tax rate, and implemented footprint-aware monthly retail RCI lot abandonment in `sim_classic_ext.c`.
+- **Berlin parity and determinism.** Over three annual settlements, `Berlin, Germany.sc3` reached `§118,798` → `§119,394` → `§120,108` against retail `SC3U.exe`'s `§118,239` → `§118,852` → `§120,086` (`+§22` / `+0.02%` at year three), with a dip year of `+§596` and a rebound year of `+§714`. Preserved exact golden determinism (`SHA256=47d03d2d3f0687fee95065127f621a3fd2b9b97f7d2e14c9ecec8407dd412b08`).
+- **Archives and scenarios.** Skipped `0xFFFFFFFF` tombstones in retail `.IXF`/`.DAT` indexes, fixing 58 archives including scenario text tables and `BAT.DAT`. Fixed case-insensitive title-only scenario event dispatch with or without the `.SNR` suffix. Wired `sc3k_sim_ext_setup_scenario_assets()` to resolve `.SNR` TGI string tables through `sc3k_assets_get_scenario_string()`, including for renamed scenario files. Corrected the `TXES` disaster upper bound for SC3KU disasters 7–9 (included since `fd39a0b`, verified by TXES 7–9 round-trip tests).
+- **Custom buildings and save compatibility.** Decoded `0x07f0` isometric renders across all 17 retail `.bld` files, with `0x0ef1` fallback, and parsed building categories. Mapped custom placements to exact-footprint retail fallbacks in retail-compatible `.sc3` exports and companion retail blobs, failing closed when assets are missing. Preserved lossless native `TC3L` + `TXES` round-trips with automatic reference capture.
+- **Audio parity.** Corrected Tornado SFX (`disasters/Trnado.WAV`) and added dedicated Whirlpool, Space Junk, Locusts, and Toxic Cloud SFX. Wired retail 22050 Hz disaster ambience (`WhirDst1.XA`, `RIOT.XA`, `TXICLOUD.XA`, `LocustBy.XA`, `UFOCIR.XA`, `SphitBg1.XA`, `QKCARZM4.XA`, and `THUNDER.XA`). Mapped industrial (`INDGEN.XA`), reward (`GYSER`, `CAMPUS`, `MEDRES`, `SCICNTR`, `MAYOR`, `ARTCNTR`, and `GOLF`), and landmark (`LANDMRK.XA`) query sounds, and sorted `MUSIC/` tracks deterministically.
+
 ## v1.0.0
 
 - **60-Round Stable Release:** 20 SC3KU parity rounds, 20 smoothness rounds, and 20 zero-compromise performance rounds.

@@ -901,10 +901,13 @@ invalid:
         ui.viewports[1] = saved_vp0;
     }
 
-    if (sim_ext && !city_path)
+    if (sim_ext && !city_path) {
         sc3k_sim_ext_init(sim_ext, (uint32_t)world_meta.global_seed, city_info.valid ? city_info.year : 2000);
+        sim_ext->last_month = world_meta.current_month_index;
+        if (world_meta.ruleset == 0) sim_ext->last_month_done = true;
+    }
     if (sim_ext && city_path && !sim_ext->txes_loaded) {
-        sc3k_sim_ext_setup_scenario(sim_ext, city_path, world_meta.current_month_index);
+        sc3k_sim_ext_setup_scenario_assets(sim_ext, city_path, world_meta.current_month_index, assets);
         if (sim_ext->scenario.active) {
             sc3k_sim_ext_start_scenario_events(sim_ext, &state_a, &world_meta);
             if (!bench && !bench_m6 && !headless && !host_port && !connect_spec)
@@ -1293,7 +1296,7 @@ invalid:
                         if (!quicksave) sc3k_ui_dialog_close(&ui);
                     }
                     if (!quicksave || (!ok && retail_export))
-                        snprintf(ui.dialog_status_msg, sizeof(ui.dialog_status_msg), "%s", ok ? "Saved city" : retail_export ? "RETAIL EXPORT REQUIRES 64-256 MAP, NO .BLD, TIER 0-2" : "Save failed");
+                        snprintf(ui.dialog_status_msg, sizeof(ui.dialog_status_msg), "%s", ok ? "Saved city" : retail_export ? "RETAIL EXPORT REQUIRES 64-256 MAP, TIER 0-2, VALID FOOTPRINTS" : "Save failed");
                     snprintf(ui.toast_msg, sizeof(ui.toast_msg), "%s", ok ? (quicksave ? "QUICKSAVED" : "CITY SAVED") : retail_export ? "RETAIL EXPORT REJECTED" : quicksave ? "QUICKSAVE FAILED" : "SAVE FAILED");
                     ui.toast_ttl_ms = quicksave ? 2500 : 3000;
                     break;
@@ -1313,7 +1316,7 @@ invalid:
                         ui.last_autosave_month = world_meta.current_month_index;
                         if (sim_ext) *sim_ext = *tmp_ext;
                         if (sim_ext && !sim_ext->txes_loaded) {
-                            sc3k_sim_ext_setup_scenario(sim_ext, ui.pending_path, world_meta.current_month_index);
+                            sc3k_sim_ext_setup_scenario_assets(sim_ext, ui.pending_path, world_meta.current_month_index, assets);
                             if (sim_ext->scenario.active) {
                                 sc3k_sim_ext_start_scenario_events(sim_ext, front, &world_meta);
                                 if (!bench && !bench_m6 && !headless && !host_port && !connect_spec)
@@ -1338,8 +1341,10 @@ invalid:
                     if (sc3k_generate_new_city(front, &world_meta, &city_info, &ui.new_city_draft)) {
                         ui.last_autosave_month = world_meta.current_month_index;
                         *back = *front;
-                        if (sim_ext) sc3k_sim_ext_reset(sim_ext, (uint32_t)world_meta.global_seed, city_info.year);
                         if (sim_ext) {
+                            sc3k_sim_ext_reset(sim_ext, (uint32_t)world_meta.global_seed, city_info.year);
+                            sim_ext->last_month = world_meta.current_month_index;
+                            if (world_meta.ruleset == 0) sim_ext->last_month_done = true;
                             sim_ext->petition = (sc3k_petition_t){0};
                             sc3k_sim_ext_setup_scenario(sim_ext, NULL, world_meta.current_month_index);
                         }

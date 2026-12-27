@@ -107,6 +107,10 @@ static bool build_retail_blob(const sc3k_city_state_t *s, const sc3k_world_meta_
                               const sc3k_city_info_t *info, unsigned n, bool strict_retail,
                               const sc3k_assets_t *assets, buffer_t *blob_out)
 {
+    static const uint16_t builtin_retail[4][3] = {
+        {0x0073u, 0x007cu, 0x0084u}, {0x0bdfu, 0x0fb2u, 0x13acu},
+        {0x0bd2u, 0x0faau, 0x13afu}, {0x0bd4u, 0x0fb6u, 0x13a0u}
+    };
     buffer_t sec = {.ok = true};
     const sc3k_player_economy_t *p = &meta->players[0];
     /* treasury_simoleons is serialized in the companion 0x62f42635 info entry at offset 20. */
@@ -156,28 +160,38 @@ static bool build_retail_blob(const sc3k_city_state_t *s, const sc3k_world_meta_
     for (unsigned z = 0; z < n; ++z) for (unsigned x = 0; x < n; ++x) {
         uint16_t occ = s->building_id[z][x];
         if (!is_building_anchor(s, z, x)) continue;
-        if (strict_retail && occ >= SC3K_CUSTOM_BLD_BASE && occ < SC3K_CUSTOM_BLD_BASE + SC3K_CUSTOM_BLD_RANGE) { ok = false; goto done; }
-        unsigned w, h;
-        if (assets) {
+        bool is_custom = occ >= SC3K_CUSTOM_BLD_BASE && occ < SC3K_CUSTOM_BLD_BASE + SC3K_CUSTOM_BLD_RANGE;
+        uint16_t retail_occ = is_custom && assets ? sc3k_assets_custom_bld_retail_fallback(assets, occ) : 0;
+        if (is_custom && !retail_occ && strict_retail) { ok = false; goto done; }
+        char custom_fn[48];
+        bool full_fit = true;
+        bool claimed[15][15] = {{false}};
+        unsigned w, h, tx = 1, tz = 1, out_tx = 1, out_tz = 1;
+        if (assets && (!is_custom || sc3k_assets_custom_bld_filename(assets, occ, custom_fn, sizeof custom_fn))) {
             uint8_t fx = 1, fz = 1;
             sc3k_assets_get_occupant_footprint(assets, occ, &fx, &fz);
             w = fx < 1 ? 1 : fx > 15 ? 15 : fx;
             h = fz < 1 ? 1 : fz > 15 ? 15 : fz;
             unsigned tile_rot = (s->utility_mask[z][x] >> SC3K_UTILITY_ROT_SHIFT) & 3u;
-            unsigned tx = (tile_rot & 1u) ? h : w;
-            unsigned tz = (tile_rot & 1u) ? w : h;
+            tx = (tile_rot & 1u) ? h : w;
+            tz = (tile_rot & 1u) ? w : h;
             if (x + tx > n || z + tz > n) {
                 if (strict_retail) { ok = false; goto done; }
+                full_fit = false;
+                size_t idx = (size_t)z * n + x;
+                if (!grid[idx]) { grid[idx] = 1; claimed[0][0] = true; }
             } else for (unsigned dz = 0; dz < tz; ++dz) for (unsigned dx = 0; dx < tx; ++dx) {
                 size_t idx = (size_t)(z + dz) * n + x + dx;
                 bool bad = grid[idx] != 0 || ((dx || dz) &&
                     (s->building_id[z + dz][x + dx] ||
                      s->zone_type[z + dz][x + dx] != SC3K_ZONE_FOOTPRINT));
-                if (bad && strict_retail) { ok = false; goto done; }
-                grid[idx] = 1;
+                if (bad) {
+                    full_fit = false;
+                    if (strict_retail) { ok = false; goto done; }
+                }
+                if (!bad) { grid[idx] = 1; claimed[dz][dx] = true; }
             }
         } else {
-        unsigned tx = 1, tz = 1;
         while (x + tx < n && tx < 15 && !s->building_id[z][x + tx] &&
                s->zone_type[z][x + tx] == SC3K_ZONE_FOOTPRINT &&
                !grid[(size_t)z * n + x + tx]) ++tx;
@@ -207,16 +221,44 @@ static bool build_retail_blob(const sc3k_city_state_t *s, const sc3k_world_meta_
         if (ambiguous) {
             if (strict_retail) { ok = false; goto done; }
             tx = tz = 1;
+            full_fit = false;
+            size_t idx = (size_t)z * n + x;
+            if (!grid[idx]) { grid[idx] = 1; claimed[0][0] = true; }
         } else for (unsigned dz = 0; dz < tz; ++dz)
-            for (unsigned dx = 0; dx < tx; ++dx)
-                grid[(size_t)(z + dz) * n + x + dx] = 1;
+            for (unsigned dx = 0; dx < tx; ++dx) {
+                size_t idx = (size_t)(z + dz) * n + x + dx;
+                if (!grid[idx]) { grid[idx] = 1; claimed[dz][dx] = true; }
+                else full_fit = false;
+            }
         unsigned tile_rot = (s->utility_mask[z][x] >> SC3K_UTILITY_ROT_SHIFT) & 3u;
         w = (tile_rot & 1u) ? tz : tx;
         h = (tile_rot & 1u) ? tx : tz;
         }
+        out_tx = tx; out_tz = tz;
+        uint16_t write_occ = occ;
+        if (is_custom) {
+            if (full_fit && retail_occ) write_occ = retail_occ;
+            else {
+                unsigned zone = s->zone_type[z][x];
+                unsigned zone_idx = zone == 1 ? 0 : zone == 3 ? 2 : 1;
+                if (full_fit && w == h && w >= 1 && w <= 4) {
+                    write_occ = builtin_retail[w - 1][zone_idx];
+                } else {
+                    for (unsigned dz = 0; dz < out_tz && z + dz < n; ++dz)
+                        for (unsigned dx = 0; dx < out_tx && x + dx < n; ++dx) {
+                            if (!claimed[dz][dx]) continue;
+                            buf_put_u32(&sec, retail_packed(s, z + dz, x + dx));
+                            buf_put_u32(&sec, 1u | (1u << 6));
+                            buf_put_u32(&sec, 0); buf_put_u32(&sec, 0x207edc0eu); buf_put_u32(&sec, 0);
+                            buf_put_u16(&sec, builtin_retail[0][zone_idx]);
+                        }
+                    continue;
+                }
+            }
+        }
         buf_put_u32(&sec, retail_packed(s, z, x)); buf_put_u32(&sec, w | (h << 6));
         buf_put_u32(&sec, 0); buf_put_u32(&sec, 0x207edc0eu); buf_put_u32(&sec, 0);
-        buf_put_u16(&sec, occ);
+        buf_put_u16(&sec, write_occ);
     }
     if (strict_retail) for (unsigned z = 0; z < n; ++z) for (unsigned x = 0; x < n; ++x)
         if (s->zone_type[z][x] == SC3K_ZONE_FOOTPRINT && !grid[(size_t)z * n + x]) {
@@ -433,16 +475,33 @@ static bool save_city_internal(const char *path, const sc3k_city_state_t *s,
         buf_put_u8(&txes, ext->tutorial_active); buf_put_u8(&txes, ext->tutorial_mask);
         buf_put_u16(&txes, ext->last_petition_month);
         buf_put_u8(&txes, ext->business_deals_mask & 31u);
-        unsigned ref_limit = ext->custom_bld_ref_count;
-        if (ref_limit > SC3K_MAX_CUSTOM_BLDS) ref_limit = SC3K_MAX_CUSTOM_BLDS;
+        sc3k_custom_bld_ref_t collected_refs[SC3K_MAX_CUSTOM_BLDS];
         unsigned ref_count = 0;
-        for (unsigned i = 0; i < ref_limit; ++i)
-            if (ext->custom_bld_refs[i].filename[0]) ++ref_count;
+        for (unsigned z = 0; z < n && ref_count < SC3K_MAX_CUSTOM_BLDS; ++z)
+        for (unsigned x = 0; x < n && ref_count < SC3K_MAX_CUSTOM_BLDS; ++x) {
+            uint16_t occ = s->building_id[z][x];
+            if (occ < SC3K_CUSTOM_BLD_BASE || occ >= SC3K_CUSTOM_BLD_BASE + SC3K_CUSTOM_BLD_RANGE)
+                continue;
+            unsigned i = 0;
+            while (i < ref_count && collected_refs[i].occ_id != occ) ++i;
+            if (i < ref_count) continue;
+            sc3k_custom_bld_ref_t *ref = &collected_refs[ref_count];
+            for (i = 0; i < ext->custom_bld_ref_count && i < SC3K_MAX_CUSTOM_BLDS; ++i) {
+                if (ext->custom_bld_refs[i].occ_id == occ && ext->custom_bld_refs[i].filename[0]) {
+                    *ref = ext->custom_bld_refs[i];
+                    break;
+                }
+            }
+            if (i < ext->custom_bld_ref_count && i < SC3K_MAX_CUSTOM_BLDS) ++ref_count;
+            else if (assets && sc3k_assets_custom_bld_filename(assets, occ, ref->filename, sizeof ref->filename)) {
+                ref->occ_id = occ;
+                ++ref_count;
+            }
+        }
         buf_put_u8(&txes, (uint8_t)ref_count);
-        for (unsigned i = 0; i < ref_limit; ++i) {
-            const sc3k_custom_bld_ref_t *ref = &ext->custom_bld_refs[i];
+        for (unsigned i = 0; i < ref_count; ++i) {
+            const sc3k_custom_bld_ref_t *ref = &collected_refs[i];
             size_t len = strnlen(ref->filename, 47);
-            if (!len) continue;
             buf_put_u16(&txes, ref->occ_id); buf_put_u8(&txes, (uint8_t)len);
             buf_put_bytes(&txes, ref->filename, len);
         }

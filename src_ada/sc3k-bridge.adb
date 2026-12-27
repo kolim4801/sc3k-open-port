@@ -326,9 +326,16 @@ package body SC3K.Bridge is
       Sync_Count : Natural := 0;
       Full, Growth : Boolean;
    begin
-      if Buffer_Sync (Find_Slot (Prev.all'Address)).Epoch /= Master_Epoch then
-         Bump_All (Buffer_Sync (Find_Slot (Prev.all'Address)));
-      end if;
+      declare
+         Source : Buffer_Slot renames Buffer_Sync (Find_Slot (Prev.all'Address));
+      begin
+         if Source.Epoch /= Master_Epoch then
+            Bump_All (Source);
+         elsif Prev.Chunk_Dirty_Bits /= (Dirty_Bitset'Range => 0) then
+            Bump_Dirty (Source, Prev.Chunk_Dirty_Bits, Static => True, Growth => True);
+            Bump_Utility (Source);
+         end if;
+      end;
       if Next.all'Address /= Prev.all'Address then
          declare
             Source : Buffer_Slot renames Buffer_Sync (Find_Slot (Prev.all'Address));

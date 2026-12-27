@@ -297,6 +297,23 @@ static bool is_power_source(uint16_t id)
         id == 0x0047u || id == 0x0e01u || id == 0x3001u;
 }
 
+static uint32_t power_source_capacity(uint16_t id, bool is_classic)
+{
+    if (!is_classic) return is_power_source(id) ? 1000u : 0u;
+    switch (id) {
+    case 0x00c8u: return 6000u;  /* Coal */
+    case 0x00c9u: return 7000u;  /* Oil */
+    case 0x00cau: return 3000u;  /* Gas */
+    case 0x00cbu: return 16000u; /* Nuclear */
+    case 0x00ccu: return 200u;   /* Wind */
+    case 0x00cdu: return 5000u;  /* Solar */
+    case 0x00ceu: return 14000u; /* Microwave */
+    case 0x00cfu: return 50000u; /* Fusion */
+    case 0x00e4u: return 5000u;  /* Waste-to-Energy */
+    default: return is_power_source(id) ? 1000u : 0u;
+    }
+}
+
 static bool is_water_source(uint16_t id)
 {
     return id == 0x3002u || (id >= 0x00eau && id <= 0x00f4u) ||
@@ -667,10 +684,10 @@ bool sc3k_sim_ext_trigger_disaster(sc3k_sim_ext_t *ext, sc3k_city_state_t *city,
         case SC3K_DISASTER_TORNADO: vx = 0.4f; vy = 0.25f; ttl = 60; ext->last_sfx_kind = SC3K_SFX_TORNADO; headline = "Tornado warning!"; break;
         case SC3K_DISASTER_RIOT: ttl = 50; ext->last_sfx_kind = SC3K_SFX_RIOT; headline = "Riot reported!"; break;
         case SC3K_DISASTER_UFO: vx = 0.5f; vy = 0.3f; ttl = 55; ext->last_sfx_kind = SC3K_SFX_UFO; headline = "UFO sighted!"; break;
-        case SC3K_DISASTER_WHIRLPOOL: vx = 0.15f; vy = 0.15f; ttl = 55; ext->last_sfx_kind = SC3K_SFX_TORNADO; headline = "Whirlpool spotted offshore!"; break;
-        case SC3K_DISASTER_SPACE_JUNK: ttl = 24; ext->last_sfx_kind = SC3K_SFX_EXPLOSION; headline = "Space junk impact reported!"; break;
-        case SC3K_DISASTER_LOCUSTS: vx = 0.35f; vy = -0.2f; ttl = 65; ext->last_sfx_kind = SC3K_SFX_RIOT; headline = "Plague of locusts sweeping the city!"; break;
-        default: vx = 0.2f; vy = 0.15f; ttl = 70; ext->last_sfx_kind = SC3K_SFX_SIREN_WARN; headline = "Toxic cloud warning!"; break;
+        case SC3K_DISASTER_WHIRLPOOL: vx = 0.15f; vy = 0.15f; ttl = 55; ext->last_sfx_kind = SC3K_SFX_WHIRLPOOL; headline = "Whirlpool spotted offshore!"; break;
+        case SC3K_DISASTER_SPACE_JUNK: ttl = 24; ext->last_sfx_kind = SC3K_SFX_SPACE_JUNK; headline = "Space junk impact reported!"; break;
+        case SC3K_DISASTER_LOCUSTS: vx = 0.35f; vy = -0.2f; ttl = 65; ext->last_sfx_kind = SC3K_SFX_LOCUSTS; headline = "Plague of locusts sweeping the city!"; break;
+        default: vx = 0.2f; vy = 0.15f; ttl = 70; ext->last_sfx_kind = SC3K_SFX_TOXIC_CLOUD; headline = "Toxic cloud warning!"; break;
         }
         if (!spawn_node(ext, (uint8_t)kind, x, y, vx, vy, ttl)) return false;
     }
@@ -849,7 +866,8 @@ void sc3k_sim_ext_setup_scenario(sc3k_sim_ext_t *ext, const char *path_or_name, 
     static const char *tutorials[] = {"Tutorial on Getting Started", "Tutorial on Sea and Air", "Tutorial on Transportation"};
     for (unsigned i = 0; i < 3; ++i) {
         size_t len = strlen(tutorials[i]);
-        if (!strncasecmp(name, tutorials[i], len) && !strcasecmp(name + len, ".SNR")) {
+        if (!strncasecmp(name, tutorials[i], len) &&
+            (name[len] == '\0' || !strcasecmp(name + len, ".SNR"))) {
             ext->tutorial_active = true; ext->scenario.active = true; ext->scenario.start_month = cur_month;
             snprintf(ext->scenario.title, sizeof ext->scenario.title, "%s", tutorials[i]);
             snprintf(ext->scenario.objective, sizeof ext->scenario.objective, "Complete the tutorial checklist.");
@@ -876,7 +894,8 @@ void sc3k_sim_ext_setup_scenario(sc3k_sim_ext_t *ext, const char *path_or_name, 
     };
     for (size_t i = 0; i < sizeof(goals) / sizeof(goals[0]); ++i) {
         size_t len = strlen(goals[i].name);
-        if (strncasecmp(name, goals[i].name, len) || strcasecmp(name + len, ".SNR")) continue;
+        if (strncasecmp(name, goals[i].name, len) ||
+            (name[len] != '\0' && strcasecmp(name + len, ".SNR"))) continue;
         sc3k_scenario_goal_t *s = &ext->scenario;
         s->active = true; s->start_month = cur_month; s->time_limit_months = goals[i].months;
         s->target_pop = goals[i].pop; s->target_treasury = goals[i].treasury;
@@ -894,13 +913,78 @@ void sc3k_sim_ext_setup_scenario(sc3k_sim_ext_t *ext, const char *path_or_name, 
     }
 }
 
+void sc3k_sim_ext_setup_scenario_assets(sc3k_sim_ext_t *ext, const char *path_or_name,
+                                         uint16_t cur_month, const sc3k_assets_t *assets)
+{
+    if (!ext) return;
+    memset(&ext->scenario, 0, sizeof ext->scenario);
+    ext->tutorial_active = false;
+
+    char first_title[sizeof ext->scenario.title] = {0};
+    char candidate[sizeof ext->scenario.title] = {0};
+    static const struct { uint32_t type_id; const char *name; } scenarios[] = {
+        {0xfa47d792u, "A Better Betterfeld"}, {0x3a47d7d3u, "Criminalville"},
+        {0xfa47d7e3u, "Fall of the Wall"}, {0xda47d878u, "Frankfurtfest"},
+        {0x9a47d7f3u, "London Fires"}, {0x9a47d7feu, "Lord of the Locusts"},
+        {0xba47d808u, "Rags To Riches"}, {0xba47d814u, "Seoul World Cup"},
+        {0x1a47d81fu, "Separation Anxiety"}, {0x3a4a6724u, "Top of the World"},
+        {0xfa47d837u, "Tutorial on Getting Started"}, {0xda47d85bu, "Tutorial on Sea and Air"},
+        {0x3a47d82cu, "Tutorial on Transportation"}
+    };
+    sc3k_archive_t ar;
+    size_t plen = path_or_name ? strlen(path_or_name) : 0;
+    bool is_snr = plen >= 4 && !strcasecmp(path_or_name + plen - 4, ".SNR");
+    if (is_snr && sc3k_archive_open(&ar, path_or_name)) {
+        for (size_t i = 0; i < ar.entry_count; ++i) {
+            const sc3k_tgi_entry_t *e = &ar.entries[i];
+            if (e->group_id != 0x2026960bu || !e->type_id) continue;
+            size_t j = 0;
+            while (j < sizeof scenarios / sizeof scenarios[0] && scenarios[j].type_id != e->type_id) ++j;
+            if (j < sizeof scenarios / sizeof scenarios[0]) {
+                sc3k_sim_ext_setup_scenario(ext, scenarios[j].name, cur_month);
+                if (assets) {
+                    char loc_obj[sizeof ext->scenario.objective] = {0};
+                    if (sc3k_assets_get_scenario_string(assets, e->type_id, 1, candidate, sizeof candidate) && candidate[0]) {
+                        snprintf(ext->scenario.title, sizeof ext->scenario.title, "%s", candidate);
+                        snprintf(ext->latest_headline, sizeof ext->latest_headline, "Scenario: %s! Press V for goals.", ext->scenario.title);
+                    }
+                    if (sc3k_assets_get_scenario_string(assets, e->type_id, 0, loc_obj, sizeof loc_obj) && loc_obj[0])
+                        snprintf(ext->scenario.objective, sizeof ext->scenario.objective, "%s", loc_obj);
+                }
+                break;
+            } else if (assets && sc3k_assets_get_scenario_string(assets, e->type_id, 1, candidate, sizeof candidate) && candidate[0]) {
+                if (!first_title[0]) snprintf(first_title, sizeof first_title, "%s", candidate);
+                sc3k_sim_ext_setup_scenario(ext, candidate, cur_month);
+                if (ext->scenario.active || ext->tutorial_active) {
+                    char loc_obj[sizeof ext->scenario.objective] = {0};
+                    if (sc3k_assets_get_scenario_string(assets, e->type_id, 0, loc_obj, sizeof loc_obj) && loc_obj[0])
+                        snprintf(ext->scenario.objective, sizeof ext->scenario.objective, "%s", loc_obj);
+                    break;
+                }
+            }
+        }
+        sc3k_archive_close(&ar);
+    }
+
+    if (!ext->scenario.active && !ext->tutorial_active)
+        sc3k_sim_ext_setup_scenario(ext, path_or_name, cur_month);
+    if (!ext->scenario.active && !ext->tutorial_active && first_title[0])
+        snprintf(ext->latest_headline, sizeof ext->latest_headline, "Scenario: %s", first_title);
+}
+
 void sc3k_sim_ext_start_scenario_events(sc3k_sim_ext_t *ext, sc3k_city_state_t *city, sc3k_world_meta_t *meta)
 {
     if (!ext || !city || !meta || !ext->scenario.active || ext->scenario.status != 0 || ext->tick_count != 0) return;
     sc3k_disaster_kind_t kind = SC3K_DISASTER_NONE;
-    if (!strcmp(ext->scenario.title, "London Fires")) kind = SC3K_DISASTER_FIRE;
-    else if (!strcmp(ext->scenario.title, "Lord of the Locusts")) kind = SC3K_DISASTER_LOCUSTS;
-    else if (!strcmp(ext->scenario.title, "Criminalville")) kind = SC3K_DISASTER_RIOT;
+    if (ext->scenario.time_limit_months > 0) {
+        if (ext->scenario.require_no_fires) kind = SC3K_DISASTER_FIRE;
+        else if (ext->scenario.max_avg_crime == 40) kind = SC3K_DISASTER_RIOT;
+        else if (ext->scenario.target_pop == 50000 && ext->scenario.target_treasury == 15000) kind = SC3K_DISASTER_LOCUSTS;
+    } else {
+        if (!strcasecmp(ext->scenario.title, "London Fires")) kind = SC3K_DISASTER_FIRE;
+        else if (!strcasecmp(ext->scenario.title, "Lord of the Locusts")) kind = SC3K_DISASTER_LOCUSTS;
+        else if (!strcasecmp(ext->scenario.title, "Criminalville")) kind = SC3K_DISASTER_RIOT;
+    }
     if (kind != SC3K_DISASTER_NONE)
         (void)sc3k_sim_ext_trigger_disaster(ext, city, meta, kind, meta->active_map_size / 2u, meta->active_map_size / 2u);
 }
@@ -1028,7 +1112,9 @@ int8_t sc3k_sim_ext_aura_at(const sc3k_sim_ext_t *ext, const sc3k_city_state_t *
     return (int8_t)clamp_int(aura, -100, 100);
 }
 
-uint32_t sc3k_sim_ext_consolidate_multitile(sc3k_sim_ext_t *ext, sc3k_city_state_t *city, sc3k_world_meta_t *meta, const sc3k_assets_t *assets, uint8_t tileset)
+static uint32_t consolidate_multitile_impl(sc3k_sim_ext_t *ext, sc3k_city_state_t *city,
+                                          sc3k_world_meta_t *meta, const sc3k_assets_t *assets,
+                                          uint8_t tileset, bool grown_only)
 {
     if (!ext || !city || !meta || !assets || !meta->active_map_size || meta->active_map_size > SC3K_MAX_SIZE) return 0;
     unsigned n = meta->active_map_size, count = 0;
@@ -1042,6 +1128,7 @@ uint32_t sc3k_sim_ext_consolidate_multitile(sc3k_sim_ext_t *ext, sc3k_city_state
                 uint8_t u = city->utility_mask[b][a];
                 if (sc3k_sim_ext_is_historical(ext, (uint16_t)a, (uint16_t)b) ||
                     city->zone_type[b][a] != zone || !city->building_id[b][a] || city->road_flags[b][a] ||
+                    (grown_only && (city->building_id[b][a] < 0x0010u || city->building_id[b][a] > 0x0013u)) ||
                     (u & (SC3K_UTILITY_RAIL | SC3K_UTILITY_WATER_TILE)) || !(u & 1) || city->land_value[b][a] < (sz == 3 ? 120 : 60)) { valid = false; break; }
                 uint8_t fx = 0, fz = 0;
                 sc3k_assets_get_occupant_footprint(assets, city->building_id[b][a], &fx, &fz);
@@ -1063,6 +1150,11 @@ uint32_t sc3k_sim_ext_consolidate_multitile(sc3k_sim_ext_t *ext, sc3k_city_state
         }
     }
     return count;
+}
+
+uint32_t sc3k_sim_ext_consolidate_multitile(sc3k_sim_ext_t *ext, sc3k_city_state_t *city, sc3k_world_meta_t *meta, const sc3k_assets_t *assets, uint8_t tileset)
+{
+    return consolidate_multitile_impl(ext, city, meta, assets, tileset, false);
 }
 
 void sc3k_sim_ext_update_advisors(sc3k_sim_ext_t *ext, const sc3k_city_state_t *city, const sc3k_world_meta_t *meta, const sc3k_city_info_t *info)
@@ -1112,7 +1204,8 @@ static void apply_utility_imports(sc3k_sim_ext_t *ext, sc3k_city_state_t *city,
 {
     uint32_t prev_p_cap = ext->power_capacity, prev_w_cap = ext->water_capacity;
     bool prev_brownout = ext->power_brownout;
-    uint32_t power_cap = 0, water_cap = 0, developed = 0;
+    uint64_t power_total = 0;
+    uint32_t water_cap = 0, developed = 0;
     int ord_power_pct = 0, ord_water_pct = 0;
     for (unsigned i = 0; i < SC3K_ORDINANCE_COUNT; ++i) if (ext->ordinances_mask & (UINT32_C(1) << i)) {
         ord_power_pct += ordinances[i].power_pct;
@@ -1120,10 +1213,11 @@ static void apply_utility_imports(sc3k_sim_ext_t *ext, sc3k_city_state_t *city,
     }
     for (unsigned z = 0; z < meta->active_map_size; ++z) for (unsigned x = 0; x < meta->active_map_size; ++x) {
         uint16_t id = city->building_id[z][x];
-        if (is_power_source(id)) power_cap += 1000u;
+        power_total += power_source_capacity(id, meta->ruleset == 0);
         if (is_water_source(id)) water_cap += 1000u;
         if (is_developed_tile(city->zone_type[z][x], id)) ++developed;
     }
+    uint32_t power_cap = (uint32_t)(power_total > UINT32_MAX ? UINT32_MAX : power_total);
     unsigned power_factor = (unsigned)clamp_int(100 + ord_power_pct, 50, INT_MAX);
     unsigned water_factor = (unsigned)clamp_int(100 + ord_water_pct, 50, INT_MAX);
     uint32_t *caps[] = {&power_cap, &water_cap};
@@ -1182,6 +1276,50 @@ static void apply_utility_imports(sc3k_sim_ext_t *ext, sc3k_city_state_t *city,
         if (removed) {
             city->utility_mask[z][x] &= (uint8_t)~removed;
             mark_chunk_dirty(city, x, z);
+        }
+    }
+}
+
+static void abandon_classic_retail_lots(sc3k_sim_ext_t *ext, sc3k_city_state_t *city,
+                                        const sc3k_world_meta_t *meta, const sc3k_assets_t *assets)
+{
+    if (!assets) return;
+    unsigned n = meta->active_map_size;
+    for (unsigned z = 0; z < n; ++z) for (unsigned x = 0; x < n; ++x) {
+        uint16_t occ = city->building_id[z][x];
+        unsigned zone = city->zone_type[z][x];
+        if (zone < 1 || zone > 3 || occ < 0x0014u || occ >= SC3K_CUSTOM_BLD_BASE ||
+            (occ >= 0x00c8u && occ <= 0x00efu) || (occ >= 0x2700u && occ <= 0x273fu) ||
+            occ == 0x1388u || (occ >= 0x3000u && occ <= 0x300fu) || city->wealth_tier[z][x] != 0 ||
+            is_power_source(occ) || is_water_source(occ) ||
+            sc3k_sim_ext_is_historical(ext, (uint16_t)x, (uint16_t)z)) continue;
+        bool powered = (city->utility_mask[z][x] & 1u) != 0;
+        int demand = zone == 1 ? meta->players[0].demand_res :
+                     zone == 2 ? meta->players[0].demand_com : meta->players[0].demand_ind;
+        int chance = !powered ? 24 : (demand <= -60 ? clamp_int((-demand - 30) / 12, 1, 24) : 0);
+        if (chance <= 0) continue;
+        uint32_t h = (uint32_t)meta->current_month_index * 2654435761u ^ ((uint32_t)z << 16) ^
+                     (uint32_t)x ^ ((uint32_t)occ * 2246822519u);
+        h ^= h >> 13; h *= 1274126177u; h ^= h >> 16;
+        if ((int)(h & 255u) >= chance) continue;
+        unsigned w, ht;
+        destroy_footprint_size(city, assets, x, z, &w, &ht);
+        if (x + w > n || z + ht > n) continue;
+        city->building_id[z][x] = 0;
+        city->wealth_tier[z][x] = 0;
+        city->built_month_stamp[z][x] = UINT16_MAX;
+        city->utility_mask[z][x] &= (uint8_t)~(3u << SC3K_UTILITY_ROT_SHIFT);
+        mark_chunk_dirty(city, x, z);
+        for (unsigned dz = 0; dz < ht; ++dz) for (unsigned dx = 0; dx < w; ++dx) {
+            if ((dx || dz) && !city->building_id[z + dz][x + dx] &&
+                city->zone_type[z + dz][x + dx] == SC3K_ZONE_FOOTPRINT &&
+                !is_covered_by_other_anchor(city, assets, x + dx, z + dz, x, z)) {
+                city->zone_type[z + dz][x + dx] = zone;
+                city->wealth_tier[z + dz][x + dx] = 0;
+                city->built_month_stamp[z + dz][x + dx] = UINT16_MAX;
+                city->utility_mask[z + dz][x + dx] &= (uint8_t)~(3u << SC3K_UTILITY_ROT_SHIFT);
+                mark_chunk_dirty(city, x + dx, z + dz);
+            }
         }
     }
 }
@@ -1276,9 +1414,12 @@ void sc3k_sim_ext_step_tick(sc3k_sim_ext_t *ext, sc3k_city_state_t *city, sc3k_w
     for (unsigned i = 0; i < SC3K_BUSINESS_DEAL_COUNT; ++i) if (ext->business_deals_mask & (1u << i)) { aura_delta += business_deals[i].aura_delta; pol_delta += business_deals[i].pol_delta; crime_delta += business_deals[i].crime_delta; }
     crime_delta += (100 - (int)ext->dept_funding[0]) / 20;
     uint64_t pol = 0, crime = 0, land = 0, traffic = 0, developed = 0;
-    unsigned plants = 0, pumps = 0, schools = 0, hospitals = 0;
+    uint64_t power_total = 0;
+    unsigned pumps = 0, schools = 0, hospitals = 0;
     ext->power_aging_plants = ext->salt_pumps = ext->fresh_pumps = ext->seaport_count = ext->airport_count = 0;
     ext->landfill_cap = ext->incinerator_cap = 0;
+    /* Retail occupant footprints come from the loaded asset catalog. */
+    if (assets && meta->ruleset == 0 && (meta->pad == 0xC4u || meta->pad == 0xC3u)) abandon_classic_retail_lots(ext, city, meta, assets);
     for (unsigned z = 0; z < n; ++z) for (unsigned x = 0; x < n; ++x) {
         uint16_t id = city->building_id[z][x];
         int new_pol = clamp_int(city->pollution[z][x] + pol_delta, 0, 255);
@@ -1291,8 +1432,8 @@ void sc3k_sim_ext_step_tick(sc3k_sim_ext_t *ext, sc3k_city_state_t *city, sc3k_w
         if (is_developed_tile(city->zone_type[z][x], id)) {
             ++developed;
         }
+        power_total += power_source_capacity(id, meta->ruleset == 0);
         if (is_power_source(id)) {
-            ++plants;
             uint16_t stamp = city->built_month_stamp[z][x];
             if (stamp != UINT16_MAX && (uint16_t)(meta->current_month_index - stamp) > 540 && ext->power_aging_plants < 255) ++ext->power_aging_plants;
         }
@@ -1315,7 +1456,8 @@ void sc3k_sim_ext_step_tick(sc3k_sim_ext_t *ext, sc3k_city_state_t *city, sc3k_w
     uint64_t tiles = (uint64_t)n * n;
     int64_t pop = sc3k_display_population(info, city, meta);
     if (pop < 0) pop = 0;
-    ext->power_capacity = plants * 1000u; ext->power_demand = (uint32_t)developed;
+    ext->power_capacity = (uint32_t)(power_total > UINT32_MAX ? UINT32_MAX : power_total);
+    ext->power_demand = (uint32_t)developed;
     ext->water_capacity = pumps * 1000u; ext->water_demand = (uint32_t)developed;
     ext->garbage_tons = (uint32_t)((uint64_t)pop / 100 > UINT32_MAX ? UINT32_MAX : (uint64_t)pop / 100);
     ext->power_demand = (uint32_t)((uint64_t)ext->power_demand * (unsigned)clamp_int(100 + power_delta, 50, INT_MAX) / 100);
@@ -1365,7 +1507,7 @@ void sc3k_sim_ext_step_tick(sc3k_sim_ext_t *ext, sc3k_city_state_t *city, sc3k_w
             net -= base_exp * ext->dept_funding[k] / 100;
     }
     meta->players[0].treasury_simoleons = clamp_i128((__int128)meta->players[0].treasury_simoleons + net);
-    ext->last_consolidations = sc3k_sim_ext_consolidate_multitile(ext, city, meta, assets, tileset);
+    ext->last_consolidations = consolidate_multitile_impl(ext, city, meta, assets, tileset, meta->ruleset == 0);
     int64_t cashflow = clamp_i128(net);
     if (ext->history_count > 0) {
         unsigned prev_idx = (ext->history_head + SC3K_HISTORY_MONTHS - 1) % SC3K_HISTORY_MONTHS;

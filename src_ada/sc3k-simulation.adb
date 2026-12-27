@@ -569,7 +569,7 @@ package body SC3K.Simulation is
                                  Classic_Chance : constant Integer :=
                                    Integer'Max (0, Integer'Min (255,
                                      (Demand * 2 + Integer (State.Land_Value (Y, X)) / 4
-                                      - Integer (Tax_Rate (P.Taxes, Z, Tier, True)) * 6) / 24));
+                                      + (7 - Integer (Tax_Rate (P.Taxes, Z, Tier, True))) * 4) / 20));
                               begin
                                  if Integer (Random) < Classic_Chance then
                                     State.Building_ID (Y, X) := Word_Val (16#0010# + Tier);
@@ -627,7 +627,7 @@ package body SC3K.Simulation is
                            PRNG.Next_Range (Rng, 256, Random);
                            declare
                               Decay_Chance : constant Integer :=
-                                Integer'Max (1, Integer'Min (24, (-Demand - 30) / 32));
+                                Integer'Max (1, Integer'Min (16, (-Demand - 30) / 16));
                            begin
                               if Integer (Random) < Decay_Chance then
                                  if Cur_Tier > 0 then
@@ -640,7 +640,9 @@ package body SC3K.Simulation is
                                  end if;
                               end if;
                            end;
-                        elsif Watered and then Demand >= 25 then
+                        elsif Watered and then Demand >= 25
+                          and then State.Building_ID (Y, X) in 16#0010# .. 16#0013#
+                        then
                            declare
                               Max_Tier : Natural := Natural'Min (2, Natural (State.Land_Value (Y, X)) / 64);
                            begin
@@ -820,7 +822,7 @@ package body SC3K.Simulation is
    is
       Tax_Impulse : constant Integer_64 := (Integer_64 (Base_Tax) - Integer_64 (Cur_Tax)) * 6;
       Pop_Diff : constant Integer_64 := Integer_64 (Cur_Pop) - Integer_64 (Base_Pop);
-      Pop_Shift : constant Integer_64 := Integer_64'Max (-4, Integer_64'Min (4, -(Pop_Diff / 5000)));
+      Pop_Shift : constant Integer_64 := Integer_64'Max (-5, Integer_64'Min (5, -(Pop_Diff / 5000)));
       Recovery : constant Integer_64 :=
         (if Cur_Pop = 0 and then Base_Pop = 0 and then Has_Ready_Zone
            and then Cur_Tax <= 9 and then Cur_Demand < 40

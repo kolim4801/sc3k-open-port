@@ -34,6 +34,7 @@ struct sc3k_audio_bank {
     uint8_t music_pct, sfx_pct;
     struct { int16_t *pcm; size_t frames; uint16_t channels; uint64_t used; bool loaded, tried; } sfx[SC3K_SFX_COUNT];
     struct { char name[48]; int16_t *pcm; size_t frames; uint16_t channels; uint64_t used; } query_cache[QUERY_COUNT];
+    char last_query_name[64];
     uint64_t clock;
     size_t decoded_bytes;
 };
@@ -83,12 +84,16 @@ static const char *const sfx_files[SC3K_SFX_COUNT][2] = {
     {"interface/LvlTer.xa", NULL}, {"interface/PAUSESIM.XA", NULL}, {"interface/PLAYSIM.XA", NULL},
     {"interface/Speed.xa", NULL}, {"interface/Zmin.xa", NULL}, {"interface/Zmout.xa", NULL},
     {"interface/Maprot.xa", NULL}, {"interface/WRNSIREN.XA", NULL}, {"interface/DISFIRE.XA", NULL},
-    {"interface/DISPOL.XA", NULL}, {"disasters/Nukeboom.xa", NULL}, {"disasters/WhirLoop.wav", NULL},
+    {"interface/DISPOL.XA", NULL}, {"disasters/Nukeboom.xa", NULL}, {"disasters/Trnado.WAV", "disasters/WhirLoop.wav"},
     {"disasters/Riot.WAV", NULL}, {"disasters/UFO.WAV", NULL}, {"disasters/QKCARZM4.XA", NULL},
     {"interface/QTREE.XA", NULL}, {"interface/QWave.xa", NULL},
     {"petitioners/CHEERB1.XA", NULL}, {"petitioners/BOOC1.XA", NULL},
     {"petitioners/POLITEA1.XA", NULL}, {"petitioners/TAXCHEER.XA", NULL},
-    {"petitioners/TAXBOO.XA", NULL}, {"AUTOPLAY/STARTUP1.WAV", NULL}
+    {"petitioners/TAXBOO.XA", NULL}, {"AUTOPLAY/STARTUP1.WAV", NULL},
+    {"disasters/WhirLoop.wav", "disasters/WhirDst1.XA"},
+    {"disasters/SpJunk.wav", "disasters/SphitBg1.XA"},
+    {"disasters/LocustSw.wav", "disasters/LocustBy.XA"},
+    {"disasters/ToxCloud.wav", "disasters/TXICLOUD.XA"}
 };
 
 static bool active(const sc3k_audio_mixer_t *mix, const int16_t *pcm)
@@ -203,20 +208,28 @@ sc3k_audio_bank_t *sc3k_audio_bank_open(const char *data_dir)
     find_file_ci(data_dir, "Apps/Res/Sound/MUSIC", bank->music_dir, sizeof(bank->music_dir));
     find_file_ci(data_dir, "Apps/Res/Sound/Sfx", bank->sfx_dir, sizeof(bank->sfx_dir));
     DIR *dir = opendir(bank->music_dir);
-    if (dir) {
-        struct dirent *entry;
-        while (bank->track_count < MAX_TRACKS && (entry = readdir(dir))) {
-            size_t len = strlen(entry->d_name);
-            if (len < 3 || len >= sizeof(bank->track_names[0]) || strcasecmp(entry->d_name + len - 3, ".xa")) continue;
-            size_t i = bank->track_count;
-            char path[1024];
-            int n = snprintf(path, sizeof(path), "%s/%s", bank->music_dir, entry->d_name);
-            if (n < 0 || (size_t)n >= sizeof(path)) continue;
-            memcpy(bank->track_paths[i], path, (size_t)n + 1);
-            memcpy(bank->track_names[i], entry->d_name, len + 1); ++bank->track_count;
+    if (!dir) return bank;
+    struct dirent *entry;
+    while ((entry = readdir(dir))) {
+        const char *name = entry->d_name;
+        size_t len = strlen(name);
+        if (len < 3 || len >= sizeof(bank->track_names[0]) || strcasecmp(name + len - 3, ".xa")) continue;
+        if (bank->track_count == MAX_TRACKS && strcmp(name, bank->track_names[MAX_TRACKS - 1]) >= 0)
+            continue;
+        char path[1024];
+        int n = snprintf(path, sizeof(path), "%s/%s", bank->music_dir, name);
+        if (n < 0 || (size_t)n >= sizeof(path)) continue;
+
+        if (bank->track_count < MAX_TRACKS) ++bank->track_count;
+        size_t i = bank->track_count - 1;
+        for (; i > 0 && strcmp(name, bank->track_names[i - 1]) < 0; --i) {
+            memcpy(bank->track_names[i], bank->track_names[i - 1], sizeof(bank->track_names[i]));
+            memcpy(bank->track_paths[i], bank->track_paths[i - 1], sizeof(bank->track_paths[i]));
         }
-        closedir(dir);
+        memcpy(bank->track_paths[i], path, (size_t)n + 1);
+        memcpy(bank->track_names[i], name, len + 1);
     }
+    closedir(dir);
     return bank;
 }
 
@@ -291,14 +304,24 @@ bool sc3k_audio_bank_play_sfx_at(sc3k_audio_bank_t *bank, sc3k_audio_mixer_t *mi
     if (id >= SC3K_SFX_BULLDOZE && id <= SC3K_SFX_LEVEL_TER &&
         now && bank->last_play_ms[id] && now - bank->last_play_ms[id] < 60) return false;
     if (!bank->sfx[id].loaded && !bank->sfx[id].tried) {
+        bool transient = false;
         for (size_t i = 0; i < 2; ++i) {
             sound_result_t result = load_sound(bank, mix, sfx_files[id][i], &bank->sfx[id].pcm, &bank->sfx[id].frames, &bank->sfx[id].channels);
-            if (result == SOUND_TRANSIENT) return false;
+            if (result == SOUND_TRANSIENT) { transient = true; break; }
             if (result == SOUND_OK) { bank->sfx[id].loaded = true; bank->sfx[id].used = ++bank->clock; break; }
         }
-        if (!bank->sfx[id].loaded) bank->sfx[id].tried = true;
+        if (!bank->sfx[id].loaded && !transient) bank->sfx[id].tried = true;
     }
-    if (!bank->sfx[id].loaded) return false;
+    if (!bank->sfx[id].pcm) {
+        switch (id) {
+        case SC3K_SFX_WHIRLPOOL: id = SC3K_SFX_TORNADO; break;
+        case SC3K_SFX_SPACE_JUNK: id = SC3K_SFX_EXPLOSION; break;
+        case SC3K_SFX_LOCUSTS: id = SC3K_SFX_RIOT; break;
+        case SC3K_SFX_TOXIC_CLOUD: id = SC3K_SFX_SIREN_WARN; break;
+        default: return false;
+        }
+        return sc3k_audio_bank_play_sfx_at(bank, mix, id, pan, dist_gain);
+    }
     bank->sfx[id].used = ++bank->clock;
     bool played = play_sound(bank, mix, bank->sfx[id].pcm, bank->sfx[id].frames, bank->sfx[id].channels, pan, dist_gain);
     if (played) bank->last_play_ms[id] = now;
@@ -328,7 +351,9 @@ static bool query_sound(sc3k_audio_bank_t *bank, sc3k_audio_mixer_t *mix, const 
         snprintf(bank->query_cache[slot].name, sizeof(bank->query_cache[slot].name), "%s", name);
     }
     bank->query_cache[slot].used = ++bank->clock;
-    return play_sound(bank, mix, bank->query_cache[slot].pcm, bank->query_cache[slot].frames, bank->query_cache[slot].channels, pan, dist_gain);
+    bool played = play_sound(bank, mix, bank->query_cache[slot].pcm, bank->query_cache[slot].frames, bank->query_cache[slot].channels, pan, dist_gain);
+    if (played) snprintf(bank->last_query_name, sizeof(bank->last_query_name), "%s", bank->query_cache[slot].name);
+    return played;
 }
 
 bool sc3k_audio_bank_play_building_query(sc3k_audio_bank_t *bank, sc3k_audio_mixer_t *mix, uint16_t occ_id, uint8_t zone_type, bool is_water)
@@ -344,48 +369,60 @@ bool sc3k_audio_bank_play_query_spatial(sc3k_audio_bank_t *bank, sc3k_audio_mixe
 bool sc3k_audio_bank_play_query_spatial_powered(sc3k_audio_bank_t *bank, sc3k_audio_mixer_t *mix, uint16_t occ_id, uint8_t zone_type, bool is_water, bool powered, float pan, float dist_gain)
 {
     if (!bank || !mix) return false;
+    bank->last_query_name[0] = '\0';
     sync_mix_volumes(bank, mix);
     if (!bank->sfx_on || !(dist_gain > 0.01f)) return false;
     if (dist_gain > 1.0f) dist_gain = 1.0f;
     if (is_water) return sc3k_audio_bank_play_sfx_at(bank, mix, SC3K_SFX_QUERY_WATER, pan, dist_gain);
     if (occ_id >= 6 && occ_id <= 13) return sc3k_audio_bank_play_sfx_at(bank, mix, SC3K_SFX_QUERY_TREE, pan, dist_gain);
     const char *name = NULL, *fallback = NULL;
+    const char *fallback2 = NULL;
     switch (occ_id) {
     case 0x3001: case 0x00c8: case 0x00c9: case 0x00ca: case 0x00cb:
     case 0x00cc: case 0x00cd: case 0x00ce: case 0x00cf:
         name = "buildings/PGENER.XA"; break;
     case 0x3002: case 0x00eb: name = "buildings/WATRPUMP.XA"; break;
     case 0x3003: name = "buildings/POLICE.XA"; break;
-    case 0x3004: case 0x00d3: name = "buildings/FIRESTN.XA"; break;
+    case 0x3004: name = "buildings/FIRESTN.XA"; break;
     case 0x3005: name = "buildings/HSPITAL.XA"; break;
-    case 0x3006: case 0x00d2: case 0x00d4: name = "buildings/SCHOOL.XA"; fallback = "buildings/COLLEGE.XA"; break;
-    case 0x00d1: name = "buildings/PARK.XA"; break;
+    case 0x3006: name = "buildings/SCHOOL.XA"; fallback = "buildings/COLLEGE.XA"; break;
+    case 0x00d1: name = "buildings/GYSER.XA"; fallback = "buildings/PARK.XA"; break;
+    case 0x00d2: name = "buildings/CAMPUS.XA"; fallback = "buildings/SCHOOL.XA"; fallback2 = "buildings/COLLEGE.XA"; break;
+    case 0x00d3: name = "buildings/MEDRES.XA"; fallback = "buildings/FIRESTN.XA"; break;
+    case 0x00d4: name = "buildings/SCICNTR.XA"; fallback = "buildings/SCHOOL.XA"; fallback2 = "buildings/COLLEGE.XA"; break;
     case 0x00d5: name = "buildings/CITYHALL.XA"; break;
+    case 0x00d6: name = "buildings/MAYOR.XA"; fallback = "buildings/COMGEN.XA"; break;
     case 0x00d7: name = "buildings/CRTHSE.XA"; break;
+    case 0x00d8: name = "buildings/ARTCNTR.XA"; fallback = "buildings/COMGEN.XA"; break;
+    case 0x00d9: name = "buildings/GOLF.XA"; fallback = "buildings/PARK.XA"; fallback2 = "buildings/COMGEN.XA"; break;
     case 0x00da: name = "buildings/SPRTSSTD.XA"; break;
     case 0x00e3: name = "buildings/LANDFILL.XA"; break;
     case 0x00e4: name = "buildings/GARBAGE.XA"; break;
     case 0x00e7: name = "buildings/SHIPYRD.XA"; break;
     case 0x00e8: name = "buildings/AIRPORT.XA"; break;
-    case 0x00d6: case 0x00d8: case 0x00d9: case 0x00db: case 0x00dc:
+    case 0x00db: case 0x00dc:
         name = "buildings/COMGEN.XA"; fallback = "interface/BLDPLOP.XA"; break;
     default:
-        if (occ_id >= 0x2700 && occ_id <= 0x273f) {
-            name = "buildings/COMGEN.XA"; fallback = "interface/BLDPLOP.XA"; break;
+        if ((occ_id >= 0x2700 && occ_id <= 0x273f) ||
+            (occ_id >= SC3K_CUSTOM_BLD_BASE && occ_id < SC3K_CUSTOM_BLD_BASE + SC3K_CUSTOM_BLD_RANGE)) {
+            name = "buildings/LANDMRK.XA"; fallback = "buildings/COMGEN.XA"; break;
         }
         if (zone_type >= 1 && zone_type <= 3 && occ_id && !powered) name = "buildings/ABANGEN.XA";
         else if (zone_type == 1) name = "buildings/RESGEN.XA";
         else if (zone_type == 2) name = "buildings/COMGEN.XA";
-        else if (zone_type == 3) name = "buildings/CONGEN.XA";
-        if (name) fallback = "interface/BLDPLOP.XA";
+        else if (zone_type == 3) { name = "buildings/INDGEN.XA"; fallback = "buildings/CONGEN.XA"; }
+        if (name && !fallback) fallback = "interface/BLDPLOP.XA";
         break;
     }
-    if (!name) return sc3k_audio_bank_play_sfx_at(bank, mix, SC3K_SFX_CLICK, pan, dist_gain);
-    return query_sound(bank, mix, name, pan, dist_gain) ||
+    if (name && (query_sound(bank, mix, name, pan, dist_gain) ||
            (fallback && query_sound(bank, mix, fallback, pan, dist_gain)) ||
-           sc3k_audio_bank_play_sfx_at(bank, mix, SC3K_SFX_CLICK, pan, dist_gain);
+           (fallback2 && query_sound(bank, mix, fallback2, pan, dist_gain)) ||
+           ((!fallback || strcmp(fallback, "interface/BLDPLOP.XA") != 0) &&
+            query_sound(bank, mix, "interface/BLDPLOP.XA", pan, dist_gain)))) return true;
+    return sc3k_audio_bank_play_sfx_at(bank, mix, SC3K_SFX_CLICK, pan, dist_gain);
 }
 
+const char *sc3k_audio_bank_last_query_name(const sc3k_audio_bank_t *bank) { return bank ? bank->last_query_name : NULL; }
 size_t sc3k_audio_bank_track_count(const sc3k_audio_bank_t *bank) { return bank ? bank->track_count : 0; }
 size_t sc3k_audio_bank_track_index(const sc3k_audio_bank_t *bank) { return bank ? bank->track_index : 0; }
 const char *sc3k_audio_bank_track_name(const sc3k_audio_bank_t *bank, size_t idx) { return bank && idx < bank->track_count ? bank->track_names[idx] : NULL; }
@@ -479,8 +516,14 @@ void sc3k_audio_bank_update_ambient(sc3k_audio_bank_t *bank, sc3k_audio_mixer_t 
     else if (zoom <= 1) { names[0] = "ZONES/WIND/ZM1WIND4.XA"; target[0] = 0.25f; }
     else if (zoom == 2) { names[0] = "ZONES/WIND/ZM2WIND4.XA"; target[0] = 0.28f; }
     else { names[0] = "ZONES/ZOOM3/ZM3WIND4.XA"; target[0] = 0.30f; }
-    if (active_disaster_kind == 2 || active_disaster_kind == 7) { names[1] = "ZONES/TRAFFIC/TRAF7.XA"; target[1] = 0.45f; }
-    else if (active_disaster_kind >= 1 && active_disaster_kind <= 9) { names[1] = "ZONES/TRAFFIC/TRAF7.XA"; target[1] = 0.36f; }
+    if (active_disaster_kind == 1) { names[1] = "disasters/THUNDER.XA"; target[1] = 0.36f; }
+    else if (active_disaster_kind == 2 || active_disaster_kind == 7) { names[1] = "disasters/WhirDst1.XA"; target[1] = 0.45f; }
+    else if (active_disaster_kind == 3) { names[1] = "disasters/QKCARZM4.XA"; target[1] = 0.42f; }
+    else if (active_disaster_kind == 4) { names[1] = "disasters/RIOT.XA"; target[1] = 0.38f; }
+    else if (active_disaster_kind == 5) { names[1] = "disasters/UFOCIR.XA"; target[1] = 0.38f; }
+    else if (active_disaster_kind == 6) { names[1] = "disasters/TXICLOUD.XA"; target[1] = 0.38f; }
+    else if (active_disaster_kind == 8) { names[1] = "disasters/SphitBg1.XA"; target[1] = 0.40f; }
+    else if (active_disaster_kind == 9) { names[1] = "disasters/LocustBy.XA"; target[1] = 0.38f; }
     else if (has_airport && zoom >= 2) { names[1] = "ZONES/AIRPORT/JETLP.XA"; target[1] = 0.22f; }
     else if ((traffic_frac > 0.20f && zoom >= 2) || (city_density > 0.35f && zoom >= 3)) {
         names[1] = "ZONES/TRAFFIC/TRAF12.XA"; target[1] = 0.14f + 0.16f * city_density;

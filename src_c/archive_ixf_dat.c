@@ -57,6 +57,10 @@ static bool read_index(sc3k_archive_t *archive)
         };
         if (!(entry.type_id | entry.instance_id | entry.group_id | entry.offset | entry.size))
             break;
+        if (entry.type_id == UINT32_MAX && entry.instance_id == UINT32_MAX &&
+            entry.group_id == UINT32_MAX && entry.offset == UINT32_MAX &&
+            entry.size == UINT32_MAX)
+            continue;
         if ((entry.size && entry.offset < pos + 20) || entry.offset > size || entry.size > size - entry.offset)
             return false;
         if (entry.size && entry.offset < limit)
@@ -160,6 +164,7 @@ typedef struct {
     sc3k_archive_t archive;
     uint16_t occ_id;
     uint8_t tiles;
+    uint32_t category;
     char name[64], author[48], filename[48];
     sc3k_sprite_t *thumb, *raw_views[ROTATIONS], *sprites[ZOOMS][ROTATIONS];
     _Atomic(const sc3k_sprite_t *) cached[ZOOMS][ROTATIONS];
@@ -712,6 +717,8 @@ static void load_custom_blds(sc3k_assets_t *assets, const char *data_dir)
                         }
                     }
                 }
+                if (bld_find_entry(&b->archive, 0xc3f8d4a9u, 0x644d7179u, 0xa44d71abu, &data, &size) && size >= 4)
+                    b->category = le32(data);
                 ++assets->custom_bld_count;
             }
             free(path);
@@ -773,7 +780,7 @@ static sc3k_sprite_t *decode_bld_blob(const uint8_t *p, size_t size, bool thumbn
     }
     sp->width = (uint16_t)w; sp->height = (uint16_t)h;
     sp->origin_x = (int16_t)(w / 2); sp->origin_y = (int16_t)(h * 3 / 4);
-    /* 0x07f0 thumbnails are RGB565; 0x0ef1 view sprites are BGRA (q[0]=B,q[1]=G,q[2]=R,q[3]=A). Both pack to A<<24|B<<16|G<<8|R. */
+    /* 0x07f0 entries (G=0xe3f87b0e) are RGB565 isometric building renders; 0x0ef1 entries (G=0xe3f87b10) are BGRA BAT paint-swatch textures. Both pack to A<<24|B<<16|G<<8|R. */
     for (size_t k = 0; k < pixels; ++k) {
         if (thumbnail) {
             uint16_t v = le16(raw + 2 * k);
@@ -862,6 +869,7 @@ const sc3k_sprite_t *sc3k_assets_custom_bld_thumb(sc3k_assets_t *assets, size_t 
     return result;
 }
 
+/* Retail SC3KU BAT .bld files store the 0x07f0 isometric building render under G=0xe3f87b0e (I=0xe3f8d655, or per-rotation I=0..3 when present), while G=0xe3f87b10 (0x0ef1) holds flat BAT wall/roof paint swatches (I=0..N), not directional views. Only fall back to G=0xe3f87b10 if no G=0xe3f87b0e isometric render exists. */
 static const sc3k_sprite_t *custom_bld_sprite(sc3k_assets_t *assets, size_t idx, unsigned zoom, unsigned rot)
 {
     custom_bld_t *b = &assets->custom_blds[idx];
@@ -870,13 +878,24 @@ static const sc3k_sprite_t *custom_bld_sprite(sc3k_assets_t *assets, size_t idx,
     pthread_mutex_lock(&assets->sprite_mu);
     if (!b->sprite_tried[rot]) {
         const uint8_t *data; size_t size;
-        b->sprite_tried[rot] = true;
-        if (bld_find_entry(&b->archive, 0xc3f8d4a9u, 0xe3f87b10u, rot, &data, &size) ||
-            (rot && bld_find_entry(&b->archive, 0xc3f8d4a9u, 0xe3f87b10u, 0, &data, &size))) {
-            errno = 0;
-            b->raw_views[rot] = decode_bld_blob(data, size, false);
-            if (!b->raw_views[rot] && errno == ENOMEM) b->sprite_tried[rot] = false;
-        }
+        sc3k_sprite_t *raw = NULL;
+        errno = 0;
+        if (bld_find_entry(&b->archive, 0xc3f8d4a9u, 0xe3f87b0eu, rot, &data, &size))
+            raw = decode_bld_blob(data, size, true);
+        if (!raw && errno != ENOMEM &&
+            bld_find_entry(&b->archive, 0xc3f8d4a9u, 0xe3f87b0eu, 0xe3f8d655u, &data, &size))
+            raw = decode_bld_blob(data, size, true);
+        for (unsigned r = 0; r < 4 && !raw && errno != ENOMEM; ++r)
+            if (r != rot && bld_find_entry(&b->archive, 0xc3f8d4a9u, 0xe3f87b0eu, r, &data, &size))
+                raw = decode_bld_blob(data, size, true);
+        if (!raw && errno != ENOMEM &&
+            bld_find_entry(&b->archive, 0xc3f8d4a9u, 0xe3f87b10u, rot, &data, &size))
+            raw = decode_bld_blob(data, size, false);
+        for (unsigned r = 0; r < 4 && !raw && errno != ENOMEM; ++r)
+            if (r != rot && bld_find_entry(&b->archive, 0xc3f8d4a9u, 0xe3f87b10u, r, &data, &size))
+                raw = decode_bld_blob(data, size, false);
+        b->raw_views[rot] = raw;
+        b->sprite_tried[rot] = raw || errno != ENOMEM;
     }
     if (zoom < 4 && b->raw_views[rot] && !b->sprites[zoom][rot])
         b->sprites[zoom][rot] = scale_bld(b->raw_views[rot], zoom);
@@ -1358,6 +1377,50 @@ const sc3k_sprite_t *sc3k_assets_get_occupant_sprite(sc3k_assets_t *assets, uint
     return result;
 }
 
+uint16_t sc3k_assets_custom_bld_retail_fallback(const sc3k_assets_t *assets, uint16_t occ_id)
+{
+    int idx = find_custom_bld_by_occ(assets, occ_id);
+    if (idx < 0) return 0;
+    const custom_bld_t *b = &assets->custom_blds[idx];
+    uint8_t tiles = b->tiles;
+    if (tiles < 1 || tiles > 4) return 0;
+
+    if (b->category == 0x212u) {
+        for (unsigned i = 0; i < assets->catalog.landmark_count; ++i) {
+            const landmark_t *landmark = &assets->catalog.landmarks[i];
+            if (landmark->tx == tiles && landmark->tz == tiles &&
+                landmark->id > 0 && landmark->id < SC3K_CUSTOM_BLD_BASE)
+                return landmark->id;
+        }
+    }
+
+    uint8_t zone = 2;
+    switch (b->category) {
+    case 0x208u: zone = 1; break;
+    case 0x20au: zone = 3; break;
+    }
+    uint8_t fx, fz;
+    uint16_t cand = sc3k_assets_pick_rci_building(assets, zone, 1, tiles, 0, occ_id);
+    if (cand > 0 && cand < SC3K_CUSTOM_BLD_BASE) {
+        sc3k_assets_get_occupant_footprint(assets, cand, &fx, &fz);
+        if (fx == tiles && fz == tiles) return cand;
+    }
+
+    unsigned z = zone - 1u;
+    unsigned s = tiles - 1u;
+    for (unsigned d = 0; d < 3; ++d) {
+        for (unsigned t = 0; t < 3; ++t) {
+            for (unsigned i = 0; i < assets->catalog.rci_count[z][d][s][t]; ++i) {
+                cand = assets->catalog.rci[z][d][s][t][i];
+                if (!cand || cand >= SC3K_CUSTOM_BLD_BASE) continue;
+                sc3k_assets_get_occupant_footprint(assets, cand, &fx, &fz);
+                if (fx == tiles && fz == tiles) return cand;
+            }
+        }
+    }
+    return 0;
+}
+
 void sc3k_assets_get_occupant_footprint(const sc3k_assets_t *assets, uint16_t occ,
                                          uint8_t *tiles_x, uint8_t *tiles_z)
 {
@@ -1797,10 +1860,10 @@ static void load_budget_taxes(sc3k_world_meta_t *meta, section_t save, size_t st
                 if (rem >= 460u) {
                     out_budget->nd_inc_ytd = le32(tail + p + 412);
                     out_budget->bd_inc_ytd = le32(tail + p + 420);
-                    out_budget->nd_exp_ytd = le32(tail + p + 428);
+                    out_budget->nd_exp_ytd = le32(tail + p + 404);
                     out_budget->nd_inc_mo = le32(tail + p + 436);
                     out_budget->bd_inc_mo = le32(tail + p + 444);
-                    out_budget->nd_exp_mo = le32(tail + p + 452);
+                    out_budget->nd_exp_mo = le32(tail + p + 428);
                 }
             }
             sc3k_tax_matrix_t *taxes = &meta->players[0].taxes;
@@ -2157,6 +2220,8 @@ bool sc3k_load_sc3_city_ext(const char *path, sc3k_city_state_t *state,
     sc3k_sim_ext_init(ext_out, (uint32_t)meta->global_seed, info.valid ? info.year : 2000);
     section_t txes = city_entry(&archive, 0x53455854u);
     if (!txes.data) {
+        ext_out->last_month = meta->current_month_index;
+        if (meta->ruleset == 0) ext_out->last_month_done = true;
         if (info.valid && (info.monthly_dept_expense > 0 || info.dept_expense[0] > 0 ||
             info.dept_funding[0] > 0 || info.dept_funding[1] > 0 ||
             info.dept_funding[2] > 0 || info.dept_funding[3] > 0 ||
